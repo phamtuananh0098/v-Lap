@@ -1,9 +1,12 @@
-# Build v-Lap V1.1 Windows Standalone (.exe) + Inno Setup Installer + SHA-256 Checksum Manifest
+# Build v-Lap Windows Standalone (.exe) + Inno Setup Installer + SHA-256 Checksum Manifest
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-Write-Host "=== [1/5] Building v-Lap V1.1 via PyInstaller ===" -ForegroundColor Cyan
+$AppVersion = (& .\.venv\Scripts\python.exe -c "from core.version import APP_VERSION; print(APP_VERSION)").Trim()
+if (-not $AppVersion) { $AppVersion = "1.2.0" }
+
+Write-Host "=== [1/5] Building v-Lap V$AppVersion via PyInstaller ===" -ForegroundColor Cyan
 .\.venv\Scripts\python.exe scripts\generate_icons.py
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean packaging\vLap.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed with exit code $LASTEXITCODE" }
@@ -44,7 +47,7 @@ $Iscc = @(
 
 $ReleaseDir = Join-Path $Root "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
-Get-ChildItem -Path $ReleaseDir -Include "v-Lap_V1.1*_Setup_Windows_x64*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+Get-ChildItem -Path $ReleaseDir -Include "v-Lap_V*_Setup_Windows_x64*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
 
 if ($Iscc) {
     & $Iscc (Join-Path $Root "packaging\installer_windows.iss")
@@ -55,9 +58,9 @@ if ($Iscc) {
 }
 
 Write-Host "=== [5/5] Generating SHA-256 Checksum Manifest for Auto-Updater ===" -ForegroundColor Cyan
-$ManifestPath = Join-Path $ReleaseDir "v-Lap_V1.1.1_Setup_Windows_x64.sha256"
+$ManifestPath = Join-Path $ReleaseDir "v-Lap_V${AppVersion}_Setup_Windows_x64.sha256"
 $Lines = @()
-Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Extension -in @(".exe", ".bin") } | Sort-Object Name | ForEach-Object {
+Get-ChildItem -Path $ReleaseDir -Filter "v-Lap_V${AppVersion}_Setup_Windows_x64*" -File | Where-Object { $_.Extension -in @(".exe", ".bin") } | Sort-Object Name | ForEach-Object {
     $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
     $Lines += "$hash  $($_.Name)"
 }
@@ -66,4 +69,4 @@ if ($Lines.Count -gt 0) {
     Write-Host "  SHA-256 manifest written: $ManifestPath" -ForegroundColor Green
 }
 
-Write-Host "=== BUILD_VLAP_DONE ===" -ForegroundColor Green
+Write-Host "=== BUILD_VLAP_DONE (v$AppVersion) ===" -ForegroundColor Green

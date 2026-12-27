@@ -532,6 +532,10 @@ class VideoCullSettings:
     auto_check_updates: bool = True
     skipped_update_version: str = ""
 
+    # Project Persistence & Auto-Resume
+    last_project_id: str = ""
+    auto_reopen_last_project: bool = True
+
     def save(self) -> None:
         cfg_path = get_config_file()
         cfg_path.parent.mkdir(parents=True, exist_ok=True)

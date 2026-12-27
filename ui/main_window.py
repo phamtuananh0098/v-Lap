@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -14,13 +15,16 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSlider,
     QSplitter,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +35,7 @@ from core.analyzer import (
     filter_and_sort_videos,
     save_folder_cache,
 )
+from core.cloud_storage import CloudAccountStore
 from core.exporter import (
     auto_organize_subfolders,
     copy_or_move_clips,
@@ -44,16 +49,19 @@ from core.exporter import (
 from core.hardware import HardwareProfile, detect_hardware
 from core.models import ClipDecision, FilterCriteria, VideoAnalysisResult, VideoCullSettings
 from core.nle_bridge import NLEImportSummary
+from core.project_manager import ActionLogEntry, ProjectManager, project_id_for_folder
 from core.updater import UpdateInfo, normalize_github_repo
 from core.version import APP_SHORT_TITLE, APP_TITLE, DEFAULT_GITHUB_REPO
 from core.video_editor import render_storyboard_sequence, trim_single_clip
 from core.vlm_verifier import verify_shortlist_ollama
+from ui.cloud_sync_dialog import CloudSyncDialog
 from ui.color_match_dialog import ColorMatchStudioDialog
 from ui.drop_utils import classify_paths, extract_dropped_payload, has_droppable_media
 from ui.filter_sidebar import FilterSidebar
 from ui.nle_roundtrip_dialog import NLERoundTripDialog
 from ui.photo_studio_dialog import PhotoStudioDialog
 from ui.progress_dialog import ProgressDialog
+from ui.project_history_dialog import ProjectHistoryDialog
 from ui.sequence_panel import StoryboardSequencePanel
 from ui.settings_dialog import SettingsDialog
 from ui.stereo_convert_dialog import StereoConvertDialog, StereoConvertWorker
@@ -214,10 +222,16 @@ class MainWindow(QMainWindow):
         self.settings = VideoCullSettings.load()
         self.hardware: HardwareProfile = detect_hardware(self.settings.ollama_url)
         self.pipeline = VideoAnalysisPipeline(self.hardware, self.settings)
+        self.project_manager = ProjectManager()
+        self.cloud_store = CloudAccountStore()
 
         self.current_folder: Optional[Path] = None
+        self.current_project_id: str = ""
+        self.current_project_name: str = ""
         self.all_clips: List[VideoAnalysisResult] = []
         self.filtered_clips: List[VideoAnalysisResult] = []
+        self.action_history: List[ActionLogEntry] = []
+        self._is_restoring_project: bool = False
         self.criteria = FilterCriteria()
         self._scan_worker: Optional[ScanWorker] = None
         self._drop_worker: Optional[DropAnalyzeWorker] = None
@@ -228,7 +242,7 @@ class MainWindow(QMainWindow):
         self._update_check_worker: Optional[UpdateCheckWorker] = None
         self._pending_update_info: Optional[UpdateInfo] = None
 
-        # Debounced cache save (avoids synchronous 6MB+ JSON disk freeze on every click/keystroke for 1000-clip folders!)
+        # Debounced cache + persistent project snapshot save (never freezes UI & guarantees zero reset!)
         self._cache_dirty: bool = False
         self._cache_save_timer = QTimer(self)
         self._cache_save_timer.setSingleShot(True)
@@ -239,12 +253,19 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._update_counts()
 
-        # Silent background check for new GitHub Release 3.5s after launch (skipped in smoke-test mode)
+        # Global Ctrl+Z undo shortcut (ignored when typing inside text fields)
+        self._undo_shortcut = QShortcut(QKeySequence.Undo, self)
+        self._undo_shortcut.activated.connect(self._on_undo_shortcut)
+
+        # Auto-reopen last worked project on startup (zero reset after exit/shutdown!)
         import sys as _sys
-        if "--smoke-test" not in _sys.argv and self.settings.auto_check_updates:
-            repo = normalize_github_repo(self.settings.github_repo or DEFAULT_GITHUB_REPO)
-            if repo:
-                QTimer.singleShot(3500, self._silent_check_updates)
+        if "--smoke-test" not in _sys.argv:
+            if self.settings.auto_reopen_last_project and self.settings.last_project_id:
+                QTimer.singleShot(150, self._auto_restore_last_project)
+            if self.settings.auto_check_updates:
+                repo = normalize_github_repo(self.settings.github_repo or DEFAULT_GITHUB_REPO)
+                if repo:
+                    QTimer.singleShot(3500, self._silent_check_updates)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -271,39 +292,54 @@ class MainWindow(QMainWindow):
 
         h_lay.addSpacing(8)
 
-        self.btn_folder = QPushButton("📂 Chọn thư mục Source Video")
+        self.btn_folder = QPushButton("📂 Mở thư mục")
         self.btn_folder.setObjectName("PrimaryBtn")
+        self.btn_folder.setToolTip("Chọn thư mục chứa Source Video để quét & lọc AI")
         self.btn_folder.clicked.connect(self._choose_folder)
         h_lay.addWidget(self.btn_folder)
 
-        self.chk_recursive = QCheckBox("Quét cả thư mục con")
+        self.chk_recursive = QCheckBox("Thư mục con")
+        self.chk_recursive.setToolTip("Quét cả các thư mục con bên trong")
         self.chk_recursive.setChecked(self.settings.recursive_scan)
         self.chk_recursive.stateChanged.connect(self._on_recursive_changed)
         h_lay.addWidget(self.chk_recursive)
 
-        self.btn_rescan = QPushButton("↻ Quét lại")
-        self.btn_rescan.setToolTip("Quét lại từ đầu (bỏ qua cache)")
+        self.btn_rescan = QPushButton("↻")
+        self.btn_rescan.setToolTip("Quét lại thư mục hiện tại từ đầu (bỏ qua cache)")
+        self.btn_rescan.setFixedWidth(34)
         self.btn_rescan.setEnabled(False)
         self.btn_rescan.clicked.connect(lambda: self.current_folder and self._start_scan(self.current_folder, force_rescan=True))
         h_lay.addWidget(self.btn_rescan)
 
-        self.lbl_folder = QLabel("Kéo thả Video / Ảnh / Thư mục vào đây hoặc chọn thư mục...")
+        self.lbl_folder = QLabel("Kéo thả Video / Ảnh / Thư mục vào đây hoặc chọn dự án...")
         self.lbl_folder.setStyleSheet("color:#9CA3AF; font-size:12px;")
         h_lay.addWidget(self.lbl_folder, 1)
 
-        self.btn_photo_studio = QPushButton("📸 Studio Ảnh (RAW/HEIC)")
+        self.btn_projects = QPushButton("📚 Dự án & Lịch sử")
+        self.btn_projects.setStyleSheet("background:#1E293B; border:1px solid #475569; color:#F8FAFC; font-weight:600;")
+        self.btn_projects.setToolTip("Mở lại các dự án cũ đã làm việc (không reset khi thoát), xem Bảng Lịch sử Thao tác & Hoàn tác")
+        self.btn_projects.clicked.connect(lambda: self._open_project_history_dialog(0))
+        h_lay.addWidget(self.btn_projects)
+
+        self.btn_cloud = QPushButton("☁ Cloud Backup")
+        self.btn_cloud.setStyleSheet("background:#0369A1; border:1px solid #38BDF8; color:#FFFFFF; font-weight:600;")
+        self.btn_cloud.setToolTip("Kết nối Google Drive / Dropbox / OneDrive, xem chi tiết tổng & % dung lượng còn lại và đẩy dự án lên đám mây")
+        self.btn_cloud.clicked.connect(lambda: self._open_cloud_sync_dialog(None))
+        h_lay.addWidget(self.btn_cloud)
+
+        self.btn_photo_studio = QPushButton("📸 Studio Ảnh")
         self.btn_photo_studio.setStyleSheet("background:#0F766E; border:1px solid #14B8A6; color:#FFFFFF;")
-        self.btn_photo_studio.setToolTip("Mở hàng loạt ảnh (Camera RAW, HEIC, AVIF, JPG...), xem dạng Lưới / Ngang / Dọc & Xoay 90°")
+        self.btn_photo_studio.setToolTip("Mở hàng loạt ảnh (Camera RAW, HEIC, AVIF, JPG...), xem dạng Lưới / Ngang / Dọc, Zoom & Xoay 90°")
         self.btn_photo_studio.clicked.connect(self._open_photo_studio)
         h_lay.addWidget(self.btn_photo_studio)
 
-        self.btn_color_match = QPushButton("🎨 Fake Màu AI / LUT")
+        self.btn_color_match = QPushButton("🎨 Fake Màu AI")
         self.btn_color_match.setStyleSheet("background:#6D28D9; border:1px solid #8B5CF6; color:#FFFFFF;")
-        self.btn_color_match.setToolTip("Phân tích màu từ ảnh/video mẫu đẹp & Matching màu (xuất 3D LUT .cube / Render MP4)")
+        self.btn_color_match.setToolTip("Phân tích màu từ ảnh/video mẫu đẹp, giả lập 19 film, Upscaler AI 2x/4x & xuất LUT .cube")
         self.btn_color_match.clicked.connect(lambda: self._open_color_match_studio(None))
         h_lay.addWidget(self.btn_color_match)
 
-        self.btn_nle_hub = QPushButton("⇄ Premiere 2022+ ↔ Resolve 19+")
+        self.btn_nle_hub = QPushButton("⇄ Premiere ↔ Resolve")
         self.btn_nle_hub.setObjectName("SuccessBtn")
         self.btn_nle_hub.setToolTip("Trích xuất & đồng bộ 2 chiều tối ưu cho Adobe Premiere Pro 2022+ và DaVinci Resolve 19+")
         self.btn_nle_hub.clicked.connect(self._open_nle_roundtrip_hub)
@@ -314,8 +350,9 @@ class MainWindow(QMainWindow):
         self.btn_update.clicked.connect(self._open_update_dialog)
         h_lay.addWidget(self.btn_update)
 
-        self.btn_settings = QPushButton("⚙ Cài đặt")
-        self.btn_settings.setToolTip("Cài đặt Local AI, Phần cứng GPU/CPU & Cập nhật GitHub")
+        self.btn_settings = QPushButton("⚙")
+        self.btn_settings.setFixedWidth(36)
+        self.btn_settings.setToolTip("Cài đặt Local AI, Phần cứng GPU/CPU, Dự án & Cập nhật GitHub")
         self.btn_settings.clicked.connect(self._open_settings)
         h_lay.addWidget(self.btn_settings)
         main_lay.addWidget(header)
@@ -491,8 +528,12 @@ class MainWindow(QMainWindow):
         chosen = QFileDialog.getExistingDirectory(self, "Chọn thư mục chứa Source Video", start_dir)
         if not chosen:
             return
+        # Save currently open project cleanly before switching to a new folder!
+        self._flush_cache_now()
         folder = Path(chosen)
         self.current_folder = folder
+        self.current_project_id = project_id_for_folder(folder)
+        self.current_project_name = folder.name or str(folder)
         self.lbl_folder.setText(str(folder))
         self.btn_rescan.setEnabled(True)
         self._start_scan(folder, force_rescan=False)
@@ -506,6 +547,12 @@ class MainWindow(QMainWindow):
 
         def on_done(results: List[VideoAnalysisResult]) -> None:
             dlg.accept()
+            pid = project_id_for_folder(folder)
+            prev_snap = self.project_manager.load_snapshot(pid)
+            self.current_project_id = pid
+            self.current_project_name = (prev_snap.summary.name if prev_snap else "") or folder.name or str(folder)
+            self.action_history = list(prev_snap.action_history) if prev_snap else []
+
             self.all_clips = results
             # Restore saved storyboard sequence clips that had custom_order > 0
             ordered_saved = sorted([c for c in results if c.custom_order > 0], key=lambda x: x.custom_order)
@@ -514,7 +561,15 @@ class MainWindow(QMainWindow):
                 self.sequence_panel.add_clips(ordered_saved)
             self.sidebar.populate_from_results(results)
             self._apply_filters()
-            if not results:
+            if results:
+                self._record_action(
+                    "Mở dự án",
+                    "Quét lại thư mục dự án" if force_rescan else "Mở / quét thư mục dự án",
+                    target=self.current_project_name,
+                    details=f"{len(results)} clip · {folder}",
+                )
+                self._save_project_now()
+            else:
                 QMessageBox.information(self, "Không tìm thấy video", f"Không tìm thấy file video nào trong:\n{folder}")
 
         def on_fail(err: str) -> None:
@@ -617,11 +672,257 @@ class MainWindow(QMainWindow):
             self._cache_dirty = True
             self._cache_save_timer.start()
 
+    def _save_project_now(self) -> None:
+        """Atomically save active project state (clips, ratings, trim, timeline, tab, action log) to prevent reset on exit/shutdown."""
+        if not self.current_folder or not self.all_clips:
+            return
+        try:
+            active_tab = "sequence" if self.center_stack.currentIndex() == 1 else self.criteria.tab_mode
+            sort_by = str(self.combo_sort.currentData() or "name")
+            sel_clip = self.inspector._current_item
+            summary = self.project_manager.save_project(
+                folder=self.current_folder,
+                clips=self.all_clips,
+                sequence_clips=self.sequence_panel.clips(),
+                action_history=self.action_history,
+                active_tab=active_tab,
+                sort_by=sort_by,
+                selected_clip=sel_clip,
+                project_name=self.current_project_name or None,
+                project_id=self.current_project_id or None,
+            )
+            self.current_project_id = summary.project_id
+            self.current_project_name = summary.name
+            if self.settings.last_project_id != summary.project_id:
+                self.settings.last_project_id = summary.project_id
+                self.settings.save()
+        except Exception:
+            pass
+
     def _flush_cache_now(self) -> None:
         self._cache_save_timer.stop()
-        if self._cache_dirty and self.current_folder and self.all_clips:
-            self._cache_dirty = False
-            save_folder_cache(self.current_folder, self.all_clips)
+        if self.current_folder and self.all_clips:
+            if self._cache_dirty:
+                self._cache_dirty = False
+                save_folder_cache(self.current_folder, self.all_clips)
+            self._save_project_now()
+
+    # ==================== PROJECT PERSISTENCE, HISTORY, UNDO & CLOUD ====================
+    def _record_action(
+        self,
+        category: str,
+        action: str,
+        target: str = "",
+        details: str = "",
+        undo_data: Optional[dict] = None,
+    ) -> None:
+        if self._is_restoring_project:
+            return
+        entry = ActionLogEntry(
+            timestamp=dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            category=category,
+            action=action,
+            target=target,
+            details=details,
+            undo_data=dict(undo_data or {}),
+        )
+        self.action_history.append(entry)
+        if len(self.action_history) > 1000:
+            self.action_history = self.action_history[-1000:]
+        self._save_cache()
+
+    def _on_undo_shortcut(self) -> None:
+        fw = self.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return
+        ok, msg = self._undo_last_action()
+        self.statusBar().showMessage(msg, 4000)
+
+    def _undo_last_action(self) -> tuple[bool, str]:
+        """Reverse the most recent reversible curation action (Pick/Reject or Star Rating)."""
+        target_entry: Optional[ActionLogEntry] = None
+        for entry in reversed(self.action_history):
+            if entry.undo_data and entry.undo_data.get("type") in ("decision", "rating"):
+                target_entry = entry
+                break
+        if target_entry is None:
+            return False, "Không còn thao tác Chọn/Loại hoặc Chấm sao nào để hoàn tác."
+
+        ud = dict(target_entry.undo_data)
+        target_entry.undo_data = {}  # Mark consumed so consecutive Undo keeps stepping backwards
+        fp = str(ud.get("file_path", ""))
+        clip = next((c for c in self.all_clips if str(c.file_path) == fp), None)
+        if clip is None:
+            return False, f"Không tìm thấy clip '{target_entry.target}' để hoàn tác."
+
+        utype = ud.get("type")
+        if utype == "decision":
+            prev_val = str(ud.get("prev_decision", ClipDecision.UNDECIDED.value))
+            try:
+                clip.decision = ClipDecision(prev_val)
+            except Exception:
+                clip.decision = ClipDecision.UNDECIDED
+            detail = f"Khôi phục trạng thái → {clip.decision.value}"
+        elif utype == "rating":
+            clip.rating = max(0, min(5, int(ud.get("prev_rating", 0))))
+            detail = f"Khôi phục sao → {clip.rating}★"
+        else:
+            return False, "Thao tác không hỗ trợ hoàn tác."
+
+        self.grid.refresh_current()
+        self.sequence_panel.refresh_list()
+        if self.inspector._current_item is clip:
+            self.inspector.load_clip(clip, autoplay=False)
+        self._update_counts()
+        self._record_action("Hoàn tác", f"Hoàn tác: {target_entry.action}", target=clip.filename, details=detail)
+        return True, f"↶ Đã hoàn tác '{target_entry.action}' trên {clip.filename} ({detail})."
+
+    def _auto_restore_last_project(self) -> None:
+        if not self.settings.auto_reopen_last_project or not self.settings.last_project_id:
+            return
+        if self.all_clips:
+            return
+        self._reopen_project_by_id(self.settings.last_project_id, silent=True)
+
+    def _reopen_project_by_id(self, project_id: str, silent: bool = False) -> bool:
+        """Instantly reopen a saved project from its snapshot with zero rescan & zero reset!"""
+        # Persist current project before switching to another
+        if self.current_folder and self.all_clips and project_id != self.current_project_id:
+            self._flush_cache_now()
+
+        snap = self.project_manager.load_snapshot(project_id)
+        if snap is None:
+            if not silent:
+                QMessageBox.warning(self, "Không mở được dự án", "Không tìm thấy dữ liệu lưu trữ của dự án này.")
+            return False
+
+        clips = self.project_manager.restore_clips_from_snapshot(snap)
+        folder = Path(snap.summary.folder_path)
+        if not clips and not folder.exists():
+            if not silent:
+                QMessageBox.warning(
+                    self,
+                    "Thư mục nguồn không tồn tại",
+                    f"Thư mục '{folder}' hiện không còn trên ổ đĩa (hoặc ổ gắn ngoài chưa cắm).",
+                )
+            return False
+
+        self.inspector.stop_playback()
+        self._is_restoring_project = True
+        try:
+            self.current_folder = folder
+            self.current_project_id = snap.summary.project_id
+            self.current_project_name = snap.summary.name or folder.name or str(folder)
+            self.all_clips = clips
+            self.action_history = list(snap.action_history)
+            self.lbl_folder.setText(f"{self.current_project_name}  ({folder})")
+            self.btn_rescan.setEnabled(folder.exists())
+
+            # Rebuild Storyboard Timeline in exact saved order
+            self.sequence_panel.clear_sequence()
+            clip_by_path = {}
+            for c in clips:
+                try:
+                    clip_by_path[str(c.file_path.resolve()).lower()] = c
+                except Exception:
+                    clip_by_path[str(c.file_path).lower()] = c
+            seq_clips: List[VideoAnalysisResult] = []
+            for sp in snap.sequence_paths:
+                try:
+                    k = str(Path(sp).resolve()).lower()
+                except Exception:
+                    k = sp.lower()
+                if k in clip_by_path:
+                    seq_clips.append(clip_by_path[k])
+            if not seq_clips:
+                seq_clips = sorted([c for c in clips if c.custom_order > 0], key=lambda x: x.custom_order)
+            if seq_clips:
+                self.sequence_panel.add_clips(seq_clips, deduplicate=True)
+
+            self.sidebar.populate_from_results(self.all_clips)
+
+            # Restore saved Sort order
+            s_idx = self.combo_sort.findData(snap.sort_by)
+            if s_idx >= 0:
+                self.combo_sort.blockSignals(True)
+                self.combo_sort.setCurrentIndex(s_idx)
+                self.combo_sort.blockSignals(False)
+
+            # Restore saved Active Tab
+            target_tab = snap.active_tab if snap.active_tab in self.tab_btns else "all"
+            if target_tab == "sequence":
+                self._apply_filters()
+                self._switch_tab("sequence")
+            else:
+                self._switch_tab(target_tab)
+
+            # Restore previously selected clip
+            if snap.selected_clip_path:
+                try:
+                    sel_k = str(Path(snap.selected_clip_path).resolve()).lower()
+                except Exception:
+                    sel_k = snap.selected_clip_path.lower()
+                sel_obj = clip_by_path.get(sel_k)
+                if sel_obj is not None:
+                    self._focus_clip_in_grid(sel_obj)
+
+            self.settings.last_project_id = snap.summary.project_id
+            self.settings.save()
+        finally:
+            self._is_restoring_project = False
+
+        self._record_action(
+            "Mở dự án",
+            "Mở lại dự án cũ (tiếp tục làm việc)",
+            target=self.current_project_name,
+            details=f"{len(clips)} clip · {len(seq_clips)} Timeline",
+        )
+        self._save_project_now()
+        self.statusBar().showMessage(
+            f"✓ Đã mở lại dự án '{self.current_project_name}' ({len(clips)} clip · giữ nguyên sao, ghi chú, cắt Trim & Timeline).",
+            6000,
+        )
+        return True
+
+    def _open_project_history_dialog(self, initial_tab: int = 0) -> None:
+        self._flush_cache_now()
+        dlg = ProjectHistoryDialog(
+            pm=self.project_manager,
+            settings=self.settings,
+            current_project_id=self.current_project_id,
+            current_action_history=self.action_history,
+            initial_tab=initial_tab,
+            parent=self,
+        )
+
+        def _on_undo_from_dialog() -> None:
+            ok, msg = self._undo_last_action()
+            dlg.action_history = list(self.action_history)
+            self.statusBar().showMessage(msg, 4000)
+            if not ok:
+                QMessageBox.information(dlg, "Hoàn tác", msg)
+
+        dlg.open_project_requested.connect(lambda pid: self._reopen_project_by_id(pid, silent=False))
+        dlg.cloud_backup_requested.connect(lambda pids: self._open_cloud_sync_dialog(pids))
+        dlg.undo_requested.connect(_on_undo_from_dialog)
+        dlg.exec()
+
+    def _open_cloud_sync_dialog(self, project_ids: Optional[List[str]] = None) -> None:
+        self._flush_cache_now()
+        sel_ids = project_ids if project_ids is not None else ([self.current_project_id] if self.current_project_id else [])
+        dlg = CloudSyncDialog(
+            pm=self.project_manager,
+            store=self.cloud_store,
+            selected_project_ids=sel_ids,
+            parent=self,
+        )
+        dlg.cloud_synced.connect(
+            lambda prov, summary: (
+                self._record_action("Cloud", f"Đẩy dự án lên {prov}", target=self.current_project_name, details=summary),
+                self._save_project_now(),
+            )
+        )
+        dlg.exec()
 
     @staticmethod
     def _wait_worker(worker: Optional[QThread], timeout_ms: int = 8000) -> None:
@@ -654,23 +955,52 @@ class MainWindow(QMainWindow):
         self.inspector.load_clip(item, autoplay=False)
 
     def _set_clip_decision(self, item: VideoAnalysisResult, dec: ClipDecision) -> None:
+        prev = item.decision
+        if prev == dec:
+            return
         item.decision = dec
         self.grid.refresh_current()
         self.inspector.load_clip(item, autoplay=False)
         self._update_counts()
+        self._record_action(
+            "Chọn/Loại",
+            f"Gắn nhãn {dec.value}",
+            target=item.filename,
+            details=f"{prev.value} → {dec.value}",
+            undo_data={"type": "decision", "file_path": str(item.file_path), "prev_decision": prev.value},
+        )
         self._save_cache()
 
     def _set_clip_rating(self, item: VideoAnalysisResult, stars: int) -> None:
-        item.rating = max(0, min(5, int(stars)))
+        prev = item.rating
+        new_val = max(0, min(5, int(stars)))
+        if prev == new_val:
+            return
+        item.rating = new_val
         self.grid.refresh_current()
         self.sequence_panel.refresh_list()
         if self.inspector._current_item is item:
             self.inspector._refresh_stars_ui(item.rating)
+        self._record_action(
+            "Chấm sao",
+            f"Đánh giá {new_val}★",
+            target=item.filename,
+            details=f"{prev}★ → {new_val}★",
+            undo_data={"type": "rating", "file_path": str(item.file_path), "prev_rating": prev},
+        )
         self._save_cache()
 
     def _on_clip_edited(self, item: VideoAnalysisResult) -> None:
         self.grid.refresh_current()
         self.sequence_panel.refresh_list()
+        has_trim = item.has_trim
+        cat = "Cắt Trim" if has_trim else "Ghi chú"
+        self._record_action(
+            cat,
+            "Cập nhật Trim / Ghi chú / Feedback",
+            target=item.filename,
+            details=f"In/Out: {item.trim_in_sec:.1f}s–{item.effective_out_sec:.1f}s · {len(item.feedbacks)} feedback",
+        )
         self._save_cache()
 
     def _pick_all_filtered(self) -> None:
@@ -680,6 +1010,7 @@ class MainWindow(QMainWindow):
             c.decision = ClipDecision.PICKED
         self.grid.set_clips(self.filtered_clips)
         self._update_counts()
+        self._record_action("Chọn/Loại", "Chọn tất cả clip đang lọc", details=f"{len(self.filtered_clips)} clip")
         self._save_cache()
 
     def _open_fullscreen_player(self, item: VideoAnalysisResult) -> None:
@@ -732,6 +1063,7 @@ class MainWindow(QMainWindow):
             if c.file_path not in in_seq:
                 c.custom_order = 0
         self._update_counts()
+        self._record_action("Timeline", "Cập nhật danh sách dựng cắt", details=f"{len(seq_clips)} clip trên Timeline")
         self._save_cache()
 
     def _export_single_trim_dialog(self, item: VideoAnalysisResult) -> None:
@@ -762,6 +1094,12 @@ class MainWindow(QMainWindow):
         def on_done(ok: bool, msg: str) -> None:
             dlg.accept()
             if ok:
+                self._record_action(
+                    "Xuất file",
+                    "Cắt & xuất clip trực tiếp",
+                    target=Path(fp).name,
+                    details=f"{item.trim_in_sec:.1f}s → {item.effective_out_sec:.1f}s ({'Lossless' if lossless else 'H.264'})",
+                )
                 QMessageBox.information(self, "Cắt video thành công", f"{msg}\n\nĐường dẫn: {fp}")
             else:
                 QMessageBox.critical(self, "Lỗi cắt video", msg)
@@ -795,6 +1133,12 @@ class MainWindow(QMainWindow):
         def on_done(ok: bool, msg: str) -> None:
             dlg.accept()
             if ok:
+                self._record_action(
+                    "Xuất file",
+                    "Render ghép Timeline (.mp4)",
+                    target=Path(fp).name,
+                    details=f"{len(clips)} clip · {width}×{height} @ {fps:.0f}fps",
+                )
                 QMessageBox.information(self, "Render dựng ghép hoàn tất", f"{msg}\n\nFile: {fp}")
             else:
                 QMessageBox.critical(self, "Lỗi render video", msg)
@@ -861,6 +1205,8 @@ class MainWindow(QMainWindow):
 
             if self.current_folder is None:
                 self.current_folder = folders[0] if folders else video_files[0].parent
+                self.current_project_id = project_id_for_folder(self.current_folder)
+                self.current_project_name = self.current_folder.name or str(self.current_folder)
                 self.lbl_folder.setText(str(self.current_folder))
                 self.btn_rescan.setEnabled(True)
 
@@ -890,6 +1236,12 @@ class MainWindow(QMainWindow):
             self.sidebar.populate_from_results(self.all_clips)
             self._apply_filters()
             self._focus_clip_in_grid(new_results[0])
+            self._record_action(
+                "Kéo thả",
+                f"Kéo thả thêm {len(new_results)} video",
+                target=new_results[0].filename,
+                details=f"Tổng {len(self.all_clips)} clip trong dự án",
+            )
             self._save_cache()
             self.statusBar().showMessage(
                 f"✓ Đã thêm nhanh {len(new_results)} video kéo thả (tổng {len(self.all_clips)} clip — không cần quét lại thư mục).",
@@ -1005,6 +1357,7 @@ class MainWindow(QMainWindow):
         def on_done(ok: bool, msg: str, updated_items: list) -> None:
             prog.accept()
             if updated_items:
+                self._record_action("Âm thanh", f"Convert {len(updated_items)} clip Mono → Stereo", details=msg[:120])
                 self._save_cache()
                 self._apply_filters()
                 if self.inspector._current_item in updated_items:
@@ -1056,6 +1409,7 @@ class MainWindow(QMainWindow):
         if summary.ordered_clips:
             self.sequence_panel.clear_sequence()
             self.sequence_panel.add_clips(summary.ordered_clips, deduplicate=False)
+        self._record_action("Timeline", "Đồng bộ Timeline từ Premiere / Resolve", details=f"{len(summary.ordered_clips)} clip")
         self._save_cache()
         self._apply_filters()
         self._switch_tab("sequence")
@@ -1176,6 +1530,8 @@ class MainWindow(QMainWindow):
         trashed_set = {t.file_path for t in targets if not t.file_path.exists()}
         self.all_clips = [c for c in self.all_clips if c.file_path not in trashed_set]
         self.sequence_panel.remove_missing({c.file_path for c in self.all_clips})
+        if ok > 0:
+            self._record_action("Chọn/Loại", f"Chuyển {ok} clip vào Thùng rác", details=label)
         self._save_cache()
         self.sidebar.populate_from_results(self.all_clips)
         self._apply_filters()
@@ -1263,6 +1619,7 @@ class MainWindow(QMainWindow):
         fp, _ = QFileDialog.getSaveFileName(self, "Lưu Premiere/Resolve XML", str(Path(default_dir) / "VideoPickLab_Selects.xml"), "FCP7 XML (*.xml)")
         if fp:
             export_fcp7_xml(targets, Path(fp))
+            self._record_action("Xuất file", "Xuất Premiere / Resolve XML", target=Path(fp).name, details=f"{len(targets)} clip")
             QMessageBox.information(self, "Đã xuất XML", f"Đã lưu XML (kèm đúng thứ tự, điểm cắt In/Out & Marker Feedback):\n{fp}")
 
     def _export_edl_for_items(self, targets: List[VideoAnalysisResult]) -> None:
@@ -1273,6 +1630,7 @@ class MainWindow(QMainWindow):
         fp, _ = QFileDialog.getSaveFileName(self, "Lưu EDL", str(Path(default_dir) / "VideoPickLab_Selects.edl"), "EDL (*.edl)")
         if fp:
             export_edl(targets, Path(fp))
+            self._record_action("Xuất file", "Xuất CMX 3600 EDL", target=Path(fp).name, details=f"{len(targets)} clip")
             QMessageBox.information(self, "Đã xuất EDL", f"Đã lưu file EDL:\n{fp}")
 
     def _export_feedback_for_items(self, targets: List[VideoAnalysisResult]) -> None:
@@ -1285,6 +1643,7 @@ class MainWindow(QMainWindow):
         )
         if fp:
             export_feedback_report(targets, Path(fp))
+            self._record_action("Xuất file", "Xuất bảng Ghi chú & Feedback", target=Path(fp).name, details=f"{len(targets)} clip")
             QMessageBox.information(self, "Đã xuất bảng Feedback", f"Đã lưu bảng ghi chú & feedback:\n{fp}")
 
     def _export_menu(self) -> None:
@@ -1314,9 +1673,11 @@ class MainWindow(QMainWindow):
             fp, _ = QFileDialog.getSaveFileName(self, "Lưu báo cáo CSV", str(Path(default_dir) / "VideoPickLab_Report.csv"), "CSV (*.csv)")
             if fp:
                 export_csv_report(targets, Path(fp))
+                self._record_action("Xuất file", "Xuất báo cáo Excel CSV", target=Path(fp).name, details=f"{len(targets)} clip")
                 QMessageBox.information(self, "Đã xuất CSV", f"Đã lưu báo cáo Excel CSV:\n{fp}")
         elif chosen == a_txt:
             fp, _ = QFileDialog.getSaveFileName(self, "Lưu danh sách TXT", str(Path(default_dir) / "VideoPickLab_List.txt"), "Text (*.txt)")
             if fp:
                 export_txt_list(targets, Path(fp))
+                self._record_action("Xuất file", "Xuất danh sách TXT", target=Path(fp).name, details=f"{len(targets)} clip")
                 QMessageBox.information(self, "Đã xuất TXT", f"Đã lưu danh sách file:\n{fp}")

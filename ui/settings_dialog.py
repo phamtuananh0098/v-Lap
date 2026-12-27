@@ -23,12 +23,13 @@ from PySide6.QtWidgets import (
 from core.hardware import HardwareProfile
 from core.models import VideoCullSettings
 from core.updater import normalize_github_repo
+from core.version import APP_SHORT_TITLE
 
 
 class SettingsDialog(QDialog):
     def __init__(self, settings: VideoCullSettings, hardware: HardwareProfile, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Cài đặt Local AI, Phần cứng & Cập nhật — v-Lap V1.1")
+        self.setWindowTitle(f"Cài đặt Local AI, Phần cứng & Cập nhật — {APP_SHORT_TITLE}")
         self.resize(560, 710)
         self.settings = settings
         self.hardware = hardware
@@ -126,6 +127,10 @@ class SettingsDialog(QDialog):
         self.chk_auto_update = QCheckBox("Tự động thông báo khi có bản cập nhật mới lúc mở app")
         self.chk_auto_update.setChecked(settings.auto_check_updates)
         f_upd.addRow(self.chk_auto_update)
+
+        self.chk_auto_reopen = QCheckBox("Tự động mở lại dự án đang làm việc khi khởi động (không reset khi thoát/tắt máy)")
+        self.chk_auto_reopen.setChecked(settings.auto_reopen_last_project)
+        f_upd.addRow(self.chk_auto_reopen)
         lay.addWidget(g_upd)
 
         # Buttons
@@ -178,5 +183,6 @@ class SettingsDialog(QDialog):
         norm_repo = normalize_github_repo(self.ed_github_repo.text())
         s.github_repo = norm_repo if norm_repo else ("" if not self.ed_github_repo.text().strip() else self.ed_github_repo.text().strip())
         s.auto_check_updates = self.chk_auto_update.isChecked()
+        s.auto_reopen_last_project = self.chk_auto_reopen.isChecked()
         s.save()
         self.accept()
