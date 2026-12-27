@@ -1,8 +1,8 @@
 ; Inno Setup 6 Installer Script for v-Lap V1.1 (Windows x64)
 ; Supports seamless in-place upgrades via In-App GitHub Auto-Updater (/SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS)
 #define MyAppName "v-Lap"
-#define MyAppVersion "1.1.0"
-#define MyAppDisplay "v-Lap V1.1"
+#define MyAppVersion "1.1.1"
+#define MyAppDisplay "v-Lap V1.1.1"
 #define MyAppPublisher "v-Lap Studio (Open-Source)"
 #define MyAppExeName "v-Lap.exe"
 
@@ -17,7 +17,7 @@ DefaultGroupName={#MyAppDisplay}
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 OutputDir=..\release
-OutputBaseFilename=v-Lap_V1.1_Setup_Windows_x64
+OutputBaseFilename=v-Lap_V1.1.1_Setup_Windows_x64
 SetupIconFile=..\assets\vlap_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/fast
@@ -36,7 +36,7 @@ RestartApplications=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a Desktop shortcut for v-Lap V1.1"; GroupDescription: "Additional shortcuts:"
+Name: "desktopicon"; Description: "Create a Desktop shortcut for v-Lap V1.1.1"; GroupDescription: "Additional shortcuts:"
 
 [Files]
 Source: "..\dist\v-Lap\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

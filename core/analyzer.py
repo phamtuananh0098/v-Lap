@@ -13,6 +13,7 @@ Combines:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import threading
@@ -369,15 +370,20 @@ def load_folder_cache(folder: Path) -> Dict[str, VideoAnalysisResult]:
 
 def save_folder_cache(folder: Path, results: Sequence[VideoAnalysisResult]) -> None:
     p = _folder_cache_path(folder)
+    tmp = p.with_suffix(".json.tmp")
     payload = {
         "folder": str(folder),
         "version": 1,
         "items": [r.to_cache_dict() for r in results],
     }
     try:
-        p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
     except Exception:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 class VideoAnalysisPipeline:
@@ -524,11 +530,14 @@ class VideoAnalysisPipeline:
         if progress_cb and done_count > 0:
             progress_cb(done_count, total, f"Đã nạp nhanh {done_count}/{total} clip từ cache...")
 
-        # Warm up CLIP model once on main worker before fanning out threads
-        if to_process and self.settings.enable_clip_ai:
+        # Warm up BOTH OpenCLIP & Face AI ONCE on single thread before fanning out worker threads
+        if to_process and (self.settings.enable_clip_ai or self.settings.enable_face_ai):
             if progress_cb:
                 progress_cb(done_count, total, "Đang khởi tạo Local AI (OpenCLIP CUDA + Face AI)...")
-            _ = self.clip_engine.is_available
+            if self.settings.enable_clip_ai:
+                _ = self.clip_engine.is_available
+            if self.settings.enable_face_ai:
+                self.face_engine._lazy_init()
 
         workers = self.settings.max_workers if self.settings.max_workers > 0 else self.hardware.recommended_workers
         workers = max(1, min(workers, len(to_process) or 1))
@@ -550,6 +559,9 @@ class VideoAnalysisPipeline:
                     with lock:
                         results_map[vf] = res
                         done_count += 1
+                        if done_count % 40 == 0:
+                            self.clip_engine.empty_cuda_cache()
+                            gc.collect()
                         if progress_cb:
                             prof_tag = res.metadata.camera_profile.profile_name
                             progress_cb(done_count, total, f"[{prof_tag}] {vf.name}")
@@ -614,10 +626,13 @@ class VideoAnalysisPipeline:
         if progress_cb and done_count > 0:
             progress_cb(done_count, total, f"Đã nạp nhanh {done_count}/{total} clip từ cache...")
 
-        if to_process and self.settings.enable_clip_ai:
+        if to_process and (self.settings.enable_clip_ai or self.settings.enable_face_ai):
             if progress_cb:
                 progress_cb(done_count, total, "Đang khởi tạo Local AI...")
-            _ = self.clip_engine.is_available
+            if self.settings.enable_clip_ai:
+                _ = self.clip_engine.is_available
+            if self.settings.enable_face_ai:
+                self.face_engine._lazy_init()
 
         workers = self.settings.max_workers if self.settings.max_workers > 0 else self.hardware.recommended_workers
         workers = max(1, min(workers, len(to_process) or 1))

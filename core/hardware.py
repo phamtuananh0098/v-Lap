@@ -133,13 +133,13 @@ def detect_hardware(ollama_url: str = "http://localhost:11434") -> HardwareProfi
         hp.ollama_running = False
 
     # Auto-tune worker threads & GPU batch size for the machine
-    # e.g., i5-12600K (16 logical threads) + 32GB RAM + RTX 2070 Super (8GB VRAM) -> 6 decode workers, batch 16
-    if hp.cpu_cores >= 12 and hp.ram_gb >= 24:
-        hp.recommended_workers = 6
-    elif hp.cpu_cores >= 8:
+    # Cap at 4 parallel 4K FFmpeg decode workers to prevent RAM/handle spikes on 1000+ 4K 10-bit clip folders
+    if hp.cpu_cores >= 8 and hp.ram_gb >= 16:
         hp.recommended_workers = 4
+    elif hp.cpu_cores >= 4:
+        hp.recommended_workers = 3
     else:
-        hp.recommended_workers = max(2, hp.cpu_cores // 2)
+        hp.recommended_workers = 2
 
     if hp.cuda_available:
         if hp.gpu_vram_gb >= 12:

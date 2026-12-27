@@ -11,9 +11,11 @@ from __future__ import annotations
 import datetime as dt
 import os
 import subprocess
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -82,6 +85,58 @@ class MetricRow(QWidget):
         self.val.setText(text)
 
 
+class _PosterPreviewWidget(QLabel):
+    """Instant crash-proof poster thumbnail shown before user clicks Play (zero 4K decoder load on grid click!)."""
+
+    play_clicked = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("background-color: #08090C; border-radius: 6px; color: #9CA3AF; font-size: 11px;")
+        self._pm: Optional[QPixmap] = None
+        self._hint_text: str = "▶ Nhấn để phát Video"
+
+    def set_poster(self, thumb_path: Optional[str], hint: str = "▶ Nhấn để phát Video") -> None:
+        self._hint_text = hint
+        if thumb_path and Path(thumb_path).exists():
+            pm = QPixmap(thumb_path)
+            self._pm = pm if not pm.isNull() else None
+        else:
+            self._pm = None
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.play_clicked.emit()
+        super().mousePressEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        r = self.rect()
+        p.fillRect(r, QColor("#08090C"))
+        if self._pm is not None:
+            sc = self._pm.scaled(r.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            x = (r.width() - sc.width()) // 2
+            y = (r.height() - sc.height()) // 2
+            p.drawPixmap(x, y, sc)
+        # Translucent Play pill overlay
+        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        txt = self._hint_text
+        tw = p.fontMetrics().horizontalAdvance(txt) + 22
+        pill = r.adjusted(0, 0, 0, 0)
+        px = (r.width() - tw) // 2
+        py = r.height() - 34
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(15, 23, 42, 200))
+        p.drawRoundedRect(px, py, tw, 24, 12, 12)
+        p.setPen(QColor("#F9FAFB"))
+        p.drawText(px, py, tw, 24, Qt.AlignCenter, txt)
+
+
 class VideoInspectorPanel(QFrame):
     decision_requested = Signal(object, object)     # (VideoAnalysisResult, ClipDecision)
     rating_requested = Signal(object, int)          # (VideoAnalysisResult, 0..5)
@@ -99,6 +154,7 @@ class VideoInspectorPanel(QFrame):
         self.setMinimumWidth(360)
         self.setMaximumWidth(440)
         self._current_item: Optional[VideoAnalysisResult] = None
+        self._loaded_media_path: Optional[Path] = None
         self._seeking = False
         self._loading = False
         self._play_trim_only = False
@@ -107,12 +163,21 @@ class VideoInspectorPanel(QFrame):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(7)
 
-        # --- Inline Video Player ---
+        # --- Stacked Instant Poster (Page 0) + On-Demand Qt6 Media Player (Page 1) ---
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.setMinimumHeight(185)
+        self.preview_stack.setMaximumHeight(210)
+
+        self.poster_preview = _PosterPreviewWidget()
+        self.poster_preview.play_clicked.connect(self.toggle_play)
+
         self.video_widget = QVideoWidget()
-        self.video_widget.setMinimumHeight(185)
-        self.video_widget.setMaximumHeight(210)
         self.video_widget.setStyleSheet("background-color: #08090C; border-radius: 6px;")
-        root.addWidget(self.video_widget)
+
+        self.preview_stack.addWidget(self.poster_preview)
+        self.preview_stack.addWidget(self.video_widget)
+        self.preview_stack.setCurrentIndex(0)
+        root.addWidget(self.preview_stack)
 
         self.player = QMediaPlayer(self)
         self.audio_out = QAudioOutput(self)
@@ -122,6 +187,7 @@ class VideoInspectorPanel(QFrame):
         self.player.positionChanged.connect(self._on_pos_changed)
         self.player.durationChanged.connect(self._on_dur_changed)
         self.player.playbackStateChanged.connect(self._on_state_changed)
+        self.player.errorOccurred.connect(self._on_player_error)
 
         # Player controls
         ctrl = QHBoxLayout()
@@ -425,9 +491,36 @@ class VideoInspectorPanel(QFrame):
 
     def stop_playback(self) -> None:
         self._play_trim_only = False
-        self.player.stop()
-        # Release Windows file handle held by Qt6 FFmpeg backend so trash/move/in-place stereo replace never hits WinError 32
-        self.player.setSource(QUrl())
+        self._loaded_media_path = None
+        try:
+            self.player.stop()
+            # Release Windows file handle held by Qt6 FFmpeg backend so trash/move/in-place stereo replace never hits WinError 32
+            self.player.setSource(QUrl())
+        except Exception:
+            pass
+        self.preview_stack.setCurrentIndex(0)
+
+    def _on_player_error(self, _err, err_str: str) -> None:
+        self._play_trim_only = False
+        self.preview_stack.setCurrentIndex(0)
+        thumb = self._current_item.thumbnail_paths[0] if (self._current_item and self._current_item.thumbnail_paths) else None
+        self.poster_preview.set_poster(thumb, hint="⚠ Codec chưa hỗ trợ phát trực tiếp (vẫn lọc/cắt/xuất NLE bình thường)")
+
+    def _ensure_player_armed(self) -> bool:
+        """Lazily load current clip into QMediaPlayer ONLY when user explicitly plays/seeks (prevents 4K 10-bit crash on rapid grid browsing!)."""
+        if not self._current_item or not self._current_item.file_path.exists():
+            return False
+        ext = self._current_item.file_path.suffix.lower()
+        if ext in (".braw", ".r3d", ".crm"):
+            thumb = self._current_item.thumbnail_paths[0] if self._current_item.thumbnail_paths else None
+            self.poster_preview.set_poster(thumb, hint=f"⚠ Cinema RAW ({ext.upper()}) — xem bằng thumbnail & xuất sang Resolve")
+            return False
+        if self._loaded_media_path != self._current_item.file_path or self.player.source().isEmpty():
+            self.player.stop()
+            self.player.setSource(QUrl.fromLocalFile(str(self._current_item.file_path)))
+            self._loaded_media_path = self._current_item.file_path
+        self.preview_stack.setCurrentIndex(1)
+        return True
 
     def _refresh_stars_ui(self, rating: int) -> None:
         for idx, btn in enumerate(self.star_btns, start=1):
@@ -462,21 +555,32 @@ class VideoInspectorPanel(QFrame):
     def load_clip(self, item: Optional[VideoAnalysisResult], autoplay: bool = False) -> None:
         self._loading = True
         self._play_trim_only = False
+        same_clip = (
+            item is not None
+            and self._current_item is not None
+            and item.file_path == self._current_item.file_path
+        )
         self._current_item = item
-        self.player.stop()
+        if not same_clip:
+            self.stop_playback()
         try:
             if item is None:
                 self.lbl_filename.setText("Chưa chọn video")
+                self.poster_preview.set_poster(None, hint="Chưa chọn video")
                 self._refresh_stars_ui(0)
                 self.txt_note.setPlainText("")
                 self.list_fb.clear()
                 return
 
             self.lbl_filename.setText(item.filename)
-            if item.file_path.exists():
-                self.player.setSource(QUrl.fromLocalFile(str(item.file_path)))
-                if autoplay:
-                    self.player.play()
+            if not same_clip:
+                thumb = item.thumbnail_paths[0] if item.thumbnail_paths else None
+                self.poster_preview.set_poster(thumb, hint="▶ Nhấn để phát Video")
+                self.slider.setRange(0, max(0, int(item.metadata.duration_sec * 1000)))
+                self.slider.setValue(0)
+                self.lbl_time.setText("00:00")
+            if autoplay and self._ensure_player_armed():
+                self.player.play()
 
             self._refresh_stars_ui(item.rating)
 
@@ -573,8 +677,8 @@ class VideoInspectorPanel(QFrame):
     # --- Playback & Trim ---
     def toggle_play(self) -> None:
         self._play_trim_only = False
-        if self.player.source().isEmpty() and self._current_item and self._current_item.file_path.exists():
-            self.player.setSource(QUrl.fromLocalFile(str(self._current_item.file_path)))
+        if not self._ensure_player_armed():
+            return
         if self.player.playbackState() == QMediaPlayer.PlayingState:
             self.player.pause()
         else:
@@ -598,7 +702,8 @@ class VideoInspectorPanel(QFrame):
 
     def _on_seek_release(self) -> None:
         self._seeking = False
-        self.player.setPosition(self.slider.value())
+        if self._ensure_player_armed():
+            self.player.setPosition(self.slider.value())
 
     def _toggle_mute(self) -> None:
         muted = not self.audio_out.isMuted()
@@ -652,8 +757,8 @@ class VideoInspectorPanel(QFrame):
     def _play_trimmed_segment(self) -> None:
         if not self._current_item:
             return
-        if self.player.source().isEmpty() and self._current_item.file_path.exists():
-            self.player.setSource(QUrl.fromLocalFile(str(self._current_item.file_path)))
+        if not self._ensure_player_armed():
+            return
         self._play_trim_only = True
         self.player.setPosition(int(self._current_item.trim_in_sec * 1000))
         self.player.play()
@@ -696,7 +801,7 @@ class VideoInspectorPanel(QFrame):
         idx = list_item.data(Qt.UserRole)
         if isinstance(idx, int) and 0 <= idx < len(self._current_item.feedbacks):
             fb = self._current_item.feedbacks[idx]
-            if fb.timestamp_sec is not None:
+            if fb.timestamp_sec is not None and self._ensure_player_armed():
                 self.player.setPosition(int(fb.timestamp_sec * 1000))
 
     def _delete_selected_feedback(self) -> None:

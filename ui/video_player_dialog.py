@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import List
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -40,6 +40,10 @@ class VideoPlayerDialog(QDialog):
         self._items = items
         self._idx = max(0, min(start_index, len(items) - 1))
         self._seeking = False
+        self._load_timer = QTimer(self)
+        self._load_timer.setSingleShot(True)
+        self._load_timer.setInterval(90)
+        self._load_timer.timeout.connect(self._arm_current_media)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 10)
@@ -74,6 +78,7 @@ class VideoPlayerDialog(QDialog):
         self.player.positionChanged.connect(self._on_pos)
         self.player.durationChanged.connect(self._on_dur)
         self.player.playbackStateChanged.connect(self._on_state)
+        self.player.errorOccurred.connect(self._on_error)
 
         # Seek Bar
         seek_row = QHBoxLayout()
@@ -181,12 +186,20 @@ class VideoPlayerDialog(QDialog):
     def _load_current(self) -> None:
         if not self._items:
             return
-        item = self._items[self._idx]
         self._refresh_header()
         self.player.stop()
-        if item.file_path.exists():
+        self._load_timer.start()
+
+    def _arm_current_media(self) -> None:
+        if not self._items:
+            return
+        item = self._items[self._idx]
+        if item.file_path.exists() and item.file_path.suffix.lower() not in (".braw", ".r3d", ".crm"):
             self.player.setSource(QUrl.fromLocalFile(str(item.file_path)))
             self.player.play()
+
+    def _on_error(self, _err, err_str: str) -> None:
+        self.lbl_stats.setText(f"⚠ Không phát được trực tiếp ({err_str[:60]}) — vẫn lọc/cắt/xuất NLE bình thường")
 
     def _step(self, delta: int) -> None:
         if not self._items:
@@ -307,6 +320,18 @@ class VideoPlayerDialog(QDialog):
             return
         super().keyPressEvent(event)
 
+    def _release_player(self) -> None:
+        self._load_timer.stop()
+        try:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        except Exception:
+            pass
+
+    def done(self, r: int) -> None:
+        self._release_player()
+        super().done(r)
+
     def closeEvent(self, event) -> None:
-        self.player.stop()
+        self._release_player()
         super().closeEvent(event)

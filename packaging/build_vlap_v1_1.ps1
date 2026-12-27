@@ -44,7 +44,7 @@ $Iscc = @(
 
 $ReleaseDir = Join-Path $Root "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
-Get-ChildItem -Path $ReleaseDir -Include "v-Lap_V1.1_Setup_Windows_x64*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+Get-ChildItem -Path $ReleaseDir -Include "v-Lap_V1.1*_Setup_Windows_x64*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
 
 if ($Iscc) {
     & $Iscc (Join-Path $Root "packaging\installer_windows.iss")
@@ -55,7 +55,7 @@ if ($Iscc) {
 }
 
 Write-Host "=== [5/5] Generating SHA-256 Checksum Manifest for Auto-Updater ===" -ForegroundColor Cyan
-$ManifestPath = Join-Path $ReleaseDir "v-Lap_V1.1_Setup_Windows_x64.sha256"
+$ManifestPath = Join-Path $ReleaseDir "v-Lap_V1.1.1_Setup_Windows_x64.sha256"
 $Lines = @()
 Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Extension -in @(".exe", ".bin") } | Sort-Object Name | ForEach-Object {
     $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()

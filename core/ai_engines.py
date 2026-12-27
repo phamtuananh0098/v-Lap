@@ -186,12 +186,36 @@ class LocalClipVideoEngine:
                     self._device = "cpu"
 
                 cache_dir = str(get_models_dir(create=True) / "openclip")
+
+                # CRITICAL WINDOWS FIX: safetensors' default mmap backend (`load_file(..., backend="mmap")`)
+                # triggers intermittent Windows Access Violations (0xC0000005) in `torch/storage.py:__getitem__`
+                # when invoked from a Qt QThread alongside PySide6 GUI! Bypass mmap by reading pure bytes into RAM.
+                try:
+                    import safetensors.torch as _st_torch
+
+                    if not getattr(_st_torch, "_vlap_nommap_patched", False):
+                        _orig_load = _st_torch.load
+
+                        def _safe_load_file(filename, device="cpu", **_kw):
+                            raw = Path(filename).read_bytes()
+                            sd = _orig_load(raw)
+                            if device and str(device) != "cpu":
+                                sd = {k: v.to(device) for k, v in sd.items()}
+                            return sd
+
+                        _st_torch.load_file = _safe_load_file
+                        _st_torch._vlap_nommap_patched = True
+                except Exception:
+                    pass
+
+                # Always load weights on CPU first, then move cleanly to CUDA/MPS!
                 model, _, preprocess = open_clip.create_model_and_transforms(
                     "ViT-B-32",
                     pretrained="laion2b_s34b_b79k",
-                    device=self._device,
+                    device="cpu",
                     cache_dir=cache_dir,
                 )
+                model = model.to(self._device)
                 model.eval()
                 tokenizer = open_clip.get_tokenizer("ViT-B-32")
 
@@ -286,6 +310,14 @@ class LocalClipVideoEngine:
             except Exception:
                 pass
         return out
+
+    def empty_cuda_cache(self) -> None:
+        if self._device == "cuda" and torch is not None:
+            with self._lock:
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
     def encode_search_query(self, query: str) -> Optional[np.ndarray]:
         """Encode user text query (cached) into a normalized 512-dim CLIP vector for instant search."""
@@ -423,16 +455,20 @@ class LocalFaceEngine:
                 except Exception:
                     pass
 
-            # Fast OpenCV Haar fallback
+            # Fast OpenCV Haar fallback (strictly locked because cv2.CascadeClassifier is NOT thread-safe!)
             if self._haar_face is not None:
-                faces = self._haar_face.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(36, 36))
-                n_faces = len(faces)
-                if n_faces > 0:
-                    frames_with_face += 1
-                    metrics.face_count_max = max(metrics.face_count_max, n_faces)
-                    fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
-                    crop = gray[fy : fy + fh, fx : fx + fw]
-                    sharp_vals.append(float(cv2.Laplacian(crop, cv2.CV_64F).var()))
+                try:
+                    with self._lock:
+                        faces = self._haar_face.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(36, 36))
+                    n_faces = len(faces)
+                    if n_faces > 0:
+                        frames_with_face += 1
+                        metrics.face_count_max = max(metrics.face_count_max, n_faces)
+                        fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
+                        crop = gray[fy : fy + fh, fx : fx + fw]
+                        sharp_vals.append(float(cv2.Laplacian(crop, cv2.CV_64F).var()))
+                except Exception:
+                    pass
 
         total = len(rgb_frames)
         metrics.face_presence_ratio = round(frames_with_face / total, 3)

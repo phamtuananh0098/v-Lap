@@ -228,6 +228,13 @@ class MainWindow(QMainWindow):
         self._update_check_worker: Optional[UpdateCheckWorker] = None
         self._pending_update_info: Optional[UpdateInfo] = None
 
+        # Debounced cache save (avoids synchronous 6MB+ JSON disk freeze on every click/keystroke for 1000-clip folders!)
+        self._cache_dirty: bool = False
+        self._cache_save_timer = QTimer(self)
+        self._cache_save_timer.setSingleShot(True)
+        self._cache_save_timer.setInterval(1500)
+        self._cache_save_timer.timeout.connect(self._flush_cache_now)
+
         self.setAcceptDrops(True)
         self._build_ui()
         self._update_counts()
@@ -518,6 +525,7 @@ class MainWindow(QMainWindow):
         self._scan_worker.failed.connect(on_fail)
         self._scan_worker.start()
         dlg.exec()
+        self._wait_worker(self._scan_worker)
 
     # ==================== TABS, FILTERS & CURATION ====================
     def _switch_tab(self, mode: str) -> None:
@@ -606,7 +614,41 @@ class MainWindow(QMainWindow):
 
     def _save_cache(self) -> None:
         if self.current_folder and self.all_clips:
+            self._cache_dirty = True
+            self._cache_save_timer.start()
+
+    def _flush_cache_now(self) -> None:
+        self._cache_save_timer.stop()
+        if self._cache_dirty and self.current_folder and self.all_clips:
+            self._cache_dirty = False
             save_folder_cache(self.current_folder, self.all_clips)
+
+    @staticmethod
+    def _wait_worker(worker: Optional[QThread], timeout_ms: int = 8000) -> None:
+        if worker is None:
+            return
+        try:
+            if worker.isRunning():
+                if hasattr(worker, "cancel"):
+                    worker.cancel()
+                worker.wait(timeout_ms)
+        except Exception:
+            pass
+
+    def closeEvent(self, event) -> None:
+        self.inspector.stop_playback()
+        self._flush_cache_now()
+        for w in (
+            self._scan_worker,
+            self._drop_worker,
+            self._vlm_worker,
+            self._trim_worker,
+            self._render_worker,
+            self._stereo_worker,
+            self._update_check_worker,
+        ):
+            self._wait_worker(w, timeout_ms=4000)
+        super().closeEvent(event)
 
     def _on_clip_selected(self, item: VideoAnalysisResult) -> None:
         self.inspector.load_clip(item, autoplay=False)
@@ -727,6 +769,7 @@ class MainWindow(QMainWindow):
         self._trim_worker.finished_trim.connect(on_done)
         self._trim_worker.start()
         dlg.exec()
+        self._wait_worker(self._trim_worker)
 
     def _render_sequence_dialog(self, clips: List[VideoAnalysisResult], width: int, height: int, fps: float) -> None:
         if not clips:
@@ -759,6 +802,7 @@ class MainWindow(QMainWindow):
         self._render_worker.finished_render.connect(on_done)
         self._render_worker.start()
         dlg.exec()
+        self._wait_worker(self._render_worker)
 
     # ==================== DIRECT DRAG & DROP (ZERO FULL RELOAD!) ====================
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -860,6 +904,7 @@ class MainWindow(QMainWindow):
         self._drop_worker.failed.connect(on_fail)
         self._drop_worker.start()
         dlg.exec()
+        self._wait_worker(self._drop_worker)
 
     def _focus_clip_in_grid(self, target: VideoAnalysisResult) -> None:
         try:
@@ -972,6 +1017,7 @@ class MainWindow(QMainWindow):
         self._stereo_worker.finished_convert.connect(on_done)
         self._stereo_worker.start()
         prog.exec()
+        self._wait_worker(self._stereo_worker)
 
     # ==================== COLOR MATCH / FAKE MAU AI STUDIO ====================
     def _open_color_match_studio(self, initial_clip: Optional[VideoAnalysisResult] = None) -> None:
@@ -1085,6 +1131,7 @@ class MainWindow(QMainWindow):
         self._vlm_worker.finished_vlm.connect(on_done)
         self._vlm_worker.start()
         dlg.exec()
+        self._wait_worker(self._vlm_worker)
 
     # ==================== ACTIONS: TRASH / COPY / ORGANIZE / EXPORT ====================
     def _resolve_action_targets(self, prefer_picked: bool = True) -> List[VideoAnalysisResult]:
