@@ -1,6 +1,6 @@
 # 🎬 v-Lap V1.1 — Local AI Video & Photo Culling, Color Grading & NLE Round-Trip Studio
 
-> Mã nguồn mở (Open-Source, MIT License) chạy **100% Local AI trên máy tính Windows (GPU NVIDIA CUDA / CPU)** — lấy cảm hứng từ [PickLab](https://github.com/ngocvu13120/PickLab), mở rộng chuyên sâu cho **Editor, Colorist & Photographer**.
+> Mã nguồn mở (Open-Source, MIT License) chạy **100% Local AI trên máy tính Windows (GPU NVIDIA CUDA / CPU)** — mở rộng chuyên sâu cho **Editor, Colorist & Photographer**.
 
 ---
 
