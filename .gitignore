@@ -1,0 +1,29 @@
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# PyInstaller & Windows Installer Build Outputs
+build/
+dist/
+release/
+*.spec.bak
+
+# Local AI Models, Cache & Runtime Logs
+.vlap/
+.videopicklab/
+*.log
+*.tmp
+*.part
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
