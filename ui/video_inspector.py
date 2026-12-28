@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.models import ClipDecision, FeedbackItem, VideoAnalysisResult
+from core.timeline_organizer import ensure_clip_time_and_camera, time_slot_badge
 from ui.theme import profile_badge_colors
 
 
@@ -596,7 +597,8 @@ class VideoInspectorPanel(QFrame):
             self.txt_note.setPlainText(item.user_note)
             self._refresh_feedback_list()
 
-            # Camera Profile
+            # Camera Profile & Real-Time Capture Metadata
+            ensure_clip_time_and_camera(item)
             m = item.metadata
             p = m.camera_profile
             p_bg, p_fg = profile_badge_colors(p.profile_name, p.profile_family)
@@ -606,10 +608,17 @@ class VideoInspectorPanel(QFrame):
             )
             self.lbl_profile_family.setText(f"{p.profile_family.value} · {int(p.confidence * 100)}%")
 
-            cam_str = f"{p.camera_make} {p.camera_model}".strip() or "Chưa rõ thân máy"
+            cam_str = m.camera_unit or f"{p.camera_make} {p.camera_model}".strip() or "Chưa rõ thân máy"
+            t_icon, _tbg, t_fg = time_slot_badge(m.time_of_day)
+            time_line = (
+                f"<b>Thời gian quay:</b> <span style='color:{t_fg}; font-weight:700;'>"
+                f"{t_icon} {m.time_of_day} · {m.capture_datetime_str or 'Chưa rõ'}</span> "
+                f"({m.capture_time_source or 'Auto'})"
+            )
             cicp = " / ".join(x for x in (p.color_primaries, p.color_transfer, p.color_space) if x) or "N/A"
             det_lines = [
-                f"<b>Máy quay:</b> {cam_str}",
+                time_line,
+                f"<b>Máy quay / Nguồn:</b> {cam_str}",
                 f"<b>Video:</b> {m.width}×{m.height} ({m.resolution_tier}) · {m.fps:.2f} fps · {m.duration_sec:.1f}s · {m.orientation}",
                 f"<b>Codec:</b> {m.codec} · {p.bit_depth}-bit {p.chroma_subsampling} · {m.bitrate_mbps:.1f} Mbps · {m.file_size_mb:.1f} MB",
                 f"<b>Color Tags:</b> {cicp}",

@@ -16,6 +16,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 from send2trash import send2trash
 
 from core.models import ClipDecision, VideoAnalysisResult, VideoBadReason
+from core.timeline_organizer import ensure_clip_time_and_camera, time_slot_folder_name
 
 
 ProgressCB = Callable[[int, int, str], None]
@@ -130,15 +131,18 @@ def copy_or_move_clips(
 def auto_organize_subfolders(
     items: Sequence[VideoAnalysisResult],
     output_root: Path,
-    mode: str = "quality",  # "quality" | "profile" | "resolution_fps"
+    mode: str = "quality",  # "quality" | "profile" | "resolution_fps" | "time_of_day" | "date_time_camera" | "camera_unit"
     move: bool = False,
     progress_cb: Optional[ProgressCB] = None,
 ) -> Tuple[int, List[str]]:
     """
     Auto-organize clips into structured subfolders:
-    - mode="quality": _Best / _Picked / _Keep / _Shaky / _Blur / _BadExposure / _BadAudio / _Rejected
-    - mode="profile": S-Log3 / C-Log3 / D-Log M / HLG / Rec.709 ... (grouped by Camera Color Profile!)
+    - mode="quality": _01_Picked / _02_Best_AI / _03_Keep / _90_Shaky / _91_Blur / ...
+    - mode="profile": S-Log3 / C-Log3 / D-Log M / HLG / Rec.709 ... (grouped by Camera Color Profile)
     - mode="resolution_fps": 4K_60fps / 4K_24fps / 1080p_120fps ...
+    - mode="time_of_day": 01_RangSang_04h-06h / 02_Sang_06h-11h / 03_Trua_11h-14h / 04_Chieu_14h-18h / 05_Toi_18h-22h / 06_Dem_22h-04h
+    - mode="date_time_camera": <YYYY-MM-DD>/<TimeSlot>/<CameraUnit>/ (full multi-cam chronological job tree!)
+    - mode="camera_unit": <CameraUnit>/<TimeSlot>/ (grouped by Camera first, then Time of Day!)
     """
     output_root.mkdir(parents=True, exist_ok=True)
     ok_count = 0
@@ -146,10 +150,22 @@ def auto_organize_subfolders(
     total = len(items)
 
     for idx, item in enumerate(items, start=1):
+        ensure_clip_time_and_camera(item)
         if mode == "profile":
-            sub = _safe_folder_name(item.metadata.camera_profile.profile_name)
+            sub_path = Path(_safe_folder_name(item.metadata.camera_profile.profile_name))
         elif mode == "resolution_fps":
-            sub = _safe_folder_name(f"{item.metadata.resolution_tier}_{item.metadata.fps_bucket}")
+            sub_path = Path(_safe_folder_name(f"{item.metadata.resolution_tier}_{item.metadata.fps_bucket}"))
+        elif mode == "time_of_day":
+            sub_path = Path(time_slot_folder_name(item.metadata.time_of_day))
+        elif mode == "date_time_camera":
+            day_dir = _safe_folder_name(item.metadata.shoot_date or "Unknown_Date")
+            slot_dir = time_slot_folder_name(item.metadata.time_of_day)
+            cam_dir = _safe_folder_name(item.metadata.camera_unit or "Camera")
+            sub_path = Path(day_dir) / slot_dir / cam_dir
+        elif mode == "camera_unit":
+            cam_dir = _safe_folder_name(item.metadata.camera_unit or "Camera")
+            slot_dir = time_slot_folder_name(item.metadata.time_of_day)
+            sub_path = Path(cam_dir) / slot_dir
         else:
             if item.decision == ClipDecision.PICKED:
                 sub = "_01_Picked"
@@ -169,11 +185,12 @@ def auto_organize_subfolders(
                 sub = "_95_OtherDefects"
             else:
                 sub = "_03_Keep"
+            sub_path = Path(sub)
 
-        target_dir = output_root / sub
+        target_dir = output_root / sub_path
         target_dir.mkdir(parents=True, exist_ok=True)
         if progress_cb:
-            progress_cb(idx, total, f"Phân loại -> {sub}/{item.filename}")
+            progress_cb(idx, total, f"Phân loại -> {sub_path.as_posix()}/{item.filename}")
         try:
             if not item.file_path.exists():
                 continue
@@ -213,6 +230,7 @@ def export_csv_report(items: Sequence[VideoAnalysisResult], out_path: Path) -> N
     headers = [
         "Filename", "FullPath", "Decision", "StarRating", "OverallScore", "Badness",
         "TrimInSec", "TrimOutSec", "TrimmedDurSec", "UserNote", "Feedbacks",
+        "ShootDate", "CaptureTime", "TimeOfDay", "CameraUnit",
         "CameraProfile", "ProfileFamily", "BitDepth", "Chroma", "CameraMake", "CameraModel",
         "ProfileDetectMethod", "Resolution", "Width", "Height", "Orientation", "FPS", "DurationSec",
         "Codec", "BitrateMbps", "SizeMB",
@@ -225,6 +243,7 @@ def export_csv_report(items: Sequence[VideoAnalysisResult], out_path: Path) -> N
         w = csv.writer(f)
         w.writerow(headers)
         for i in items:
+            ensure_clip_time_and_camera(i)
             m = i.metadata
             p = m.camera_profile
             fb_str = " | ".join(
@@ -234,6 +253,7 @@ def export_csv_report(items: Sequence[VideoAnalysisResult], out_path: Path) -> N
                 i.filename, str(i.file_path), i.decision.value, i.rating, i.overall_score, i.overall_badness,
                 round(i.trim_in_sec, 2), round(i.effective_out_sec, 2), round(i.trimmed_duration_sec, 2),
                 i.user_note, fb_str,
+                m.shoot_date, m.capture_datetime_str, m.time_of_day, m.camera_unit,
                 p.profile_name, p.profile_family.value, p.bit_depth, p.chroma_subsampling, p.camera_make, p.camera_model,
                 p.detection_method, m.resolution_tier, m.width, m.height, m.orientation, m.fps, m.duration_sec,
                 m.codec, m.bitrate_mbps, m.file_size_mb,

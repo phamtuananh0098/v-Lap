@@ -37,6 +37,7 @@ from core.models import (
 )
 from core.paths import get_cache_dir
 from core.profile_detector import refine_profile_with_frames
+from core.timeline_organizer import TIME_SLOT_ORDER, ensure_clip_time_and_camera, find_multicam_overlaps
 from core.video_io import (
     extract_keyframes,
     extract_motion_bursts,
@@ -395,7 +396,7 @@ class VideoAnalysisPipeline:
         self.clip_engine = LocalClipVideoEngine(use_gpu=settings.use_gpu)
         self.face_engine = LocalFaceEngine()
 
-    def _analyze_single_video(self, video_path: Path) -> VideoAnalysisResult:
+    def _analyze_single_video(self, video_path: Path, root_folder: Optional[Path] = None) -> VideoAnalysisResult:
         stat = video_path.stat()
         res = VideoAnalysisResult(
             file_path=video_path,
@@ -403,7 +404,7 @@ class VideoAnalysisPipeline:
             file_size_bytes=stat.st_size,
         )
         try:
-            meta = probe_video_metadata(video_path, ffprobe_path=self.hardware.ffprobe_path)
+            meta = probe_video_metadata(video_path, ffprobe_path=self.hardware.ffprobe_path, root_folder=root_folder)
             res.metadata = meta
 
             use_nvdec = self.settings.use_nvdec and self.hardware.nvdec_available
@@ -521,6 +522,7 @@ class VideoAnalysisPipeline:
                 and not c.error
                 and all(Path(tp).exists() for tp in c.thumbnail_paths[:1])
             ):
+                ensure_clip_time_and_camera(c, root_folder=folder)
                 evaluate_scores_and_tags(c, self.settings)
                 results_map[f] = c
             else:
@@ -545,7 +547,7 @@ class VideoAnalysisPipeline:
         lock = threading.Lock()
         if to_process:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                fut_map = {pool.submit(self._analyze_single_video, f): f for f in to_process}
+                fut_map = {pool.submit(self._analyze_single_video, f, folder): f for f in to_process}
                 for fut in as_completed(fut_map):
                     if cancel_check and cancel_check():
                         for pending in fut_map:
@@ -617,6 +619,7 @@ class VideoAnalysisPipeline:
                 and not c.error
                 and all(Path(tp).exists() for tp in c.thumbnail_paths[:1])
             ):
+                ensure_clip_time_and_camera(c, root_folder=parent)
                 evaluate_scores_and_tags(c, self.settings)
                 results_map[f] = c
             else:
@@ -640,7 +643,7 @@ class VideoAnalysisPipeline:
 
         if to_process:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                fut_map = {pool.submit(self._analyze_single_video, f): f for f in to_process}
+                fut_map = {pool.submit(self._analyze_single_video, f, f.parent): f for f in to_process}
                 for fut in as_completed(fut_map):
                     if cancel_check and cancel_check():
                         for pending in fut_map:
@@ -675,8 +678,10 @@ def filter_and_sort_videos(
 
     q_lower = q_text.lower()
     matched: List[VideoAnalysisResult] = []
+    overlaps = find_multicam_overlaps(items) if criteria.only_multicam_overlap else {}
 
     for item in items:
+        ensure_clip_time_and_camera(item)
         meta = item.metadata
         prof = meta.camera_profile
 
@@ -688,13 +693,16 @@ def filter_and_sort_videos(
                 sim = float(np.dot(q_vec, vec))
         item.search_similarity = round(sim, 3)
 
-        # Text / Semantic search gate (also matches user notes & feedback text!)
+        # Text / Semantic search gate (also matches user notes, feedback, real-time slot & camera unit!)
         if q_text:
             text_hit = (
                 q_lower in item.filename.lower()
                 or q_lower in prof.profile_name.lower()
                 or q_lower in prof.camera_make.lower()
                 or q_lower in prof.camera_model.lower()
+                or q_lower in meta.camera_unit.lower()
+                or q_lower in meta.time_of_day.lower()
+                or q_lower in meta.shoot_date.lower()
                 or q_lower in item.user_note.lower()
                 or any(q_lower in fb.text.lower() or q_lower in fb.category.lower() for fb in item.feedbacks)
                 or any(q_lower in t.lower() for t in item.scene_tags)
@@ -711,6 +719,16 @@ def filter_and_sort_videos(
             is_bad_live = item.overall_badness >= criteria.bad_sensitivity or len(item.bad_reasons) > 0
             if not is_bad_live:
                 continue
+
+        # Real-Time Shooting Schedule & Multi-Camera Filters
+        if criteria.time_of_day_slots and meta.time_of_day not in criteria.time_of_day_slots:
+            continue
+        if criteria.shoot_dates and meta.shoot_date not in criteria.shoot_dates:
+            continue
+        if criteria.camera_units and meta.camera_unit not in criteria.camera_units:
+            continue
+        if criteria.only_multicam_overlap and overlaps.get(item.file_path, 0) <= 0:
+            continue
 
         # Camera Color Profile filters
         if criteria.profile_names and prof.profile_name not in criteria.profile_names:
@@ -800,6 +818,19 @@ def filter_and_sort_videos(
 
     if sort_key == "semantic":
         matched.sort(key=lambda x: (x.search_similarity, x.overall_score), reverse=True)
+    elif sort_key == "time_asc":
+        matched.sort(key=lambda x: (x.metadata.capture_timestamp, x.filename.lower()))
+    elif sort_key == "time_desc":
+        matched.sort(key=lambda x: (x.metadata.capture_timestamp, x.filename.lower()), reverse=True)
+    elif sort_key == "time_slot_cam":
+        matched.sort(
+            key=lambda x: (
+                x.metadata.shoot_date,
+                TIME_SLOT_ORDER.get(x.metadata.time_of_day, 99),
+                x.metadata.camera_unit.lower(),
+                x.metadata.capture_timestamp,
+            )
+        )
     elif sort_key == "rating_desc":
         matched.sort(key=lambda x: (x.rating, x.overall_score), reverse=True)
     elif sort_key == "custom":

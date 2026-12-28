@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.models import FilterCriteria, ProfileFamily, VideoAnalysisResult, VideoBadReason
+from core.timeline_organizer import TIME_SLOT_SPECS, ensure_clip_time_and_camera
 
 
 class FilterSidebar(QFrame):
@@ -85,7 +86,32 @@ class FilterSidebar(QFrame):
         scroll.setWidget(inner)
         outer.addWidget(scroll, 1)
 
-        # --- 0. STAR RATING, NOTES & TRIM FILTERS ---
+        # --- 0. REAL-TIME SHOOTING SCHEDULE (6 TIME-OF-DAY SLOTS) & MULTI-CAMERA ---
+        self._add_section("🕒 THỜI GIAN THỰC & ĐA MÁY (JOB)")
+        self.time_slot_checks: Dict[str, QCheckBox] = {}
+        for slot_key, slot_label, _hr, icon, _fp, _bg, fg in TIME_SLOT_SPECS:
+            cb = QCheckBox(f"{icon} {slot_label} (0)")
+            cb.setStyleSheet(f"color:{fg}; font-weight:600;")
+            cb.stateChanged.connect(self._emit_changed)
+            self.time_slot_checks[slot_key] = cb
+            self.lay.addWidget(cb)
+
+        self.combo_shoot_date = QComboBox()
+        self.combo_shoot_date.addItem("Ngày quay: Tất cả", "")
+        self.combo_shoot_date.currentIndexChanged.connect(self._emit_changed)
+        self.lay.addWidget(self.combo_shoot_date)
+
+        self.combo_cam_unit = QComboBox()
+        self.combo_cam_unit.addItem("Máy quay / Nguồn: Tất cả", "")
+        self.combo_cam_unit.currentIndexChanged.connect(self._emit_changed)
+        self.lay.addWidget(self.combo_cam_unit)
+
+        self.chk_multicam = QCheckBox("🎥 Chỉ hiện clip quay trùng giờ đa máy")
+        self.chk_multicam.setToolTip("Lọc nhanh các clip được >= 2 máy quay ghi cùng thời điểm thực tế")
+        self.chk_multicam.stateChanged.connect(self._emit_changed)
+        self.lay.addWidget(self.chk_multicam)
+
+        # --- 0b. STAR RATING, NOTES & TRIM FILTERS ---
         self._add_section("★ ĐÁNH GIÁ SAO, GHI CHÚ & CẮT")
         self.combo_rating = QComboBox()
         self.combo_rating.addItem("Đánh giá sao: Tất cả", 0)
@@ -249,13 +275,48 @@ class FilterSidebar(QFrame):
                 child.widget().deleteLater()
 
     def populate_from_results(self, items: Sequence[VideoAnalysisResult]) -> None:
-        """Dynamically populate Camera Profiles, Brands, and AI Scene Tags while preserving checked states."""
+        """Dynamically populate Time-of-Day slots, Shoot Dates, Camera Units, Profiles, Brands & AI Tags."""
         self._suppress = True
         try:
+            for it in items:
+                ensure_clip_time_and_camera(it)
+
             prev_fams = {k for k, cb in self.profile_family_checks.items() if cb.isChecked()}
             prev_profs = {k for k, cb in self.profile_name_checks.items() if cb.isChecked()}
             prev_scenes = {k for k, cb in self.scene_checks.items() if cb.isChecked()}
             prev_make = self.combo_make.currentData()
+            prev_date = self.combo_shoot_date.currentData()
+            prev_cam = self.combo_cam_unit.currentData()
+
+            # Real-Time 6 Time-of-Day slots counts (Rạng sáng -> Đêm)
+            slot_counts = Counter(i.metadata.time_of_day for i in items if i.metadata.time_of_day)
+            for slot_key, slot_label, _hr, icon, _fp, _bg, fg in TIME_SLOT_SPECS:
+                cnt = slot_counts.get(slot_key, 0)
+                cb = self.time_slot_checks[slot_key]
+                cb.setText(f"{icon} {slot_label} ({cnt})")
+                cb.setStyleSheet(f"color:{fg if cnt > 0 else '#6B7280'}; font-weight:{'600' if cnt > 0 else '400'};")
+
+            # Shoot Dates
+            self.combo_shoot_date.clear()
+            self.combo_shoot_date.addItem("Ngày quay: Tất cả", "")
+            date_counts = Counter(i.metadata.shoot_date for i in items if i.metadata.shoot_date)
+            for d_str in sorted(date_counts.keys()):
+                self.combo_shoot_date.addItem(f"📅 {d_str} ({date_counts[d_str]} clip)", d_str)
+            if prev_date:
+                d_idx = self.combo_shoot_date.findData(prev_date)
+                if d_idx >= 0:
+                    self.combo_shoot_date.setCurrentIndex(d_idx)
+
+            # Multi-Camera Units
+            self.combo_cam_unit.clear()
+            cam_counts = Counter(i.metadata.camera_unit for i in items if i.metadata.camera_unit)
+            self.combo_cam_unit.addItem(f"Máy quay / Nguồn: Tất cả ({len(cam_counts)} máy)", "")
+            for cu, cnt in cam_counts.most_common():
+                self.combo_cam_unit.addItem(f"🎥 {cu} ({cnt})", cu)
+            if prev_cam:
+                c_idx = self.combo_cam_unit.findData(prev_cam)
+                if c_idx >= 0:
+                    self.combo_cam_unit.setCurrentIndex(c_idx)
 
             # Profile Families
             self._clear_layout(self.profile_family_box)
@@ -315,6 +376,9 @@ class FilterSidebar(QFrame):
             self.search_input.clear()
             self.chk_ai_search.setChecked(True)
             self.combo_rating.setCurrentIndex(0)
+            self.combo_shoot_date.setCurrentIndex(0)
+            self.combo_cam_unit.setCurrentIndex(0)
+            self.chk_multicam.setChecked(False)
             self.chk_only_notes.setChecked(False)
             self.chk_only_trimmed.setChecked(False)
             self.chk_10bit.setChecked(False)
@@ -327,6 +391,7 @@ class FilterSidebar(QFrame):
             self.slider_min_score.setValue(0)
             self.lbl_min_score.setText("0+")
             for d in (
+                self.time_slot_checks,
                 self.profile_family_checks,
                 self.profile_name_checks,
                 self.res_checks,
@@ -340,9 +405,34 @@ class FilterSidebar(QFrame):
             self._suppress = False
         self._emit_changed()
 
+    def select_time_filter(
+        self,
+        time_slot: str = "",
+        shoot_date: str = "",
+        camera_unit: str = "",
+    ) -> None:
+        """Programmatically focus sidebar onto a specific Time-of-Day slot, date, and/or camera unit."""
+        self._suppress = True
+        try:
+            for k, cb in self.time_slot_checks.items():
+                cb.setChecked(bool(time_slot) and k == time_slot)
+            d_idx = self.combo_shoot_date.findData(shoot_date) if shoot_date else 0
+            self.combo_shoot_date.setCurrentIndex(max(0, d_idx))
+            c_idx = self.combo_cam_unit.findData(camera_unit) if camera_unit else 0
+            self.combo_cam_unit.setCurrentIndex(max(0, c_idx))
+        finally:
+            self._suppress = False
+        self._emit_changed()
+
     def build_criteria(self, base: FilterCriteria) -> FilterCriteria:
         base.search_query = self.search_input.text().strip()
         base.use_ai_semantic_search = self.chk_ai_search.isChecked()
+        base.time_of_day_slots = {k for k, cb in self.time_slot_checks.items() if cb.isChecked()}
+        sd = self.combo_shoot_date.currentData()
+        base.shoot_dates = {sd} if sd else set()
+        cu = self.combo_cam_unit.currentData()
+        base.camera_units = {cu} if cu else set()
+        base.only_multicam_overlap = self.chk_multicam.isChecked()
         base.profile_families = {k for k, cb in self.profile_family_checks.items() if cb.isChecked()}
         base.profile_names = {k for k, cb in self.profile_name_checks.items() if cb.isChecked()}
         mk = self.combo_make.currentData()

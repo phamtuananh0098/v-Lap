@@ -18,6 +18,7 @@ from PIL import Image
 from core.models import VideoMetadata
 from core.paths import find_executable, get_cache_dir
 from core.profile_detector import detect_camera_profile
+from core.timeline_organizer import detect_camera_unit, resolve_capture_time
 
 
 VIDEO_EXTENSIONS = {
@@ -72,18 +73,31 @@ def _parse_fps(rate_str: str) -> float:
         return 0.0
 
 
-def probe_video_metadata(video_path: Path, ffprobe_path: Optional[str] = None) -> VideoMetadata:
-    """Run ffprobe and universal camera color profile detection on a video file."""
+def probe_video_metadata(
+    video_path: Path,
+    ffprobe_path: Optional[str] = None,
+    root_folder: Optional[Path] = None,
+) -> VideoMetadata:
+    """Run ffprobe, universal camera color profile detection, and real-time shooting schedule resolution."""
     meta = VideoMetadata()
+    file_mtime = 0.0
     try:
         stat = video_path.stat()
         meta.file_size_mb = round(stat.st_size / (1024 * 1024), 2)
+        file_mtime = stat.st_mtime
     except Exception:
         pass
     meta.container = video_path.suffix.lstrip(".").upper()
 
     ffprobe = ffprobe_path or find_executable("ffprobe")
     if not ffprobe:
+        ts, dt_str, d_str, slot, src = resolve_capture_time(video_path, file_mtime=file_mtime)
+        meta.capture_timestamp = ts
+        meta.capture_datetime_str = dt_str
+        meta.shoot_date = d_str
+        meta.time_of_day = slot
+        meta.capture_time_source = src
+        meta.camera_unit = detect_camera_unit(video_path, meta.camera_profile, root_folder=root_folder)
         return meta
 
     cmd = [
@@ -98,6 +112,13 @@ def probe_video_metadata(video_path: Path, ffprobe_path: Optional[str] = None) -
         out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=15, **_no_window_kwargs())
         data = json.loads(out.decode("utf-8", errors="ignore"))
     except Exception:
+        ts, dt_str, d_str, slot, src = resolve_capture_time(video_path, file_mtime=file_mtime)
+        meta.capture_timestamp = ts
+        meta.capture_datetime_str = dt_str
+        meta.shoot_date = d_str
+        meta.time_of_day = slot
+        meta.capture_time_source = src
+        meta.camera_unit = detect_camera_unit(video_path, meta.camera_profile, root_folder=root_folder)
         return meta
 
     fmt = data.get("format") or {}
@@ -117,7 +138,9 @@ def probe_video_metadata(video_path: Path, ffprobe_path: Optional[str] = None) -
         except Exception:
             pass
     fmt_tags = fmt.get("tags") or {}
+    apple_date = str(fmt_tags.get("com.apple.quicktime.creationdate") or "")
     meta.creation_time = str(fmt_tags.get("creation_time") or "")
+    sidecar_path: Optional[Path] = None
 
     if v_stream:
         w = int(v_stream.get("width") or 0)
@@ -125,6 +148,8 @@ def probe_video_metadata(video_path: Path, ffprobe_path: Optional[str] = None) -
         # Respect rotation metadata (vertical phone/camera videos!)
         rotation = 0
         v_tags = v_stream.get("tags") or {}
+        if not meta.creation_time and v_tags.get("creation_time"):
+            meta.creation_time = str(v_tags.get("creation_time") or "")
         if "rotate" in v_tags:
             try:
                 rotation = abs(int(float(v_tags["rotate"])))
@@ -156,6 +181,7 @@ def probe_video_metadata(video_path: Path, ffprobe_path: Optional[str] = None) -
         meta.camera_profile = profile
         if sidecar:
             meta.sidecar_xml = str(sidecar)
+            sidecar_path = sidecar
 
     if a_stream:
         meta.has_audio = True
@@ -165,6 +191,21 @@ def probe_video_metadata(video_path: Path, ffprobe_path: Optional[str] = None) -
             meta.audio_sample_rate = int(a_stream.get("sample_rate") or 0)
         except Exception:
             meta.audio_sample_rate = 0
+
+    # Resolve real-world shooting time, Time-of-Day slot (Rạng sáng..Đêm) & Multi-Camera unit
+    ts, dt_str, d_str, slot, src = resolve_capture_time(
+        video_path,
+        raw_creation_time=meta.creation_time,
+        apple_creation_date=apple_date,
+        sidecar_xml=sidecar_path,
+        file_mtime=file_mtime,
+    )
+    meta.capture_timestamp = ts
+    meta.capture_datetime_str = dt_str
+    meta.shoot_date = d_str
+    meta.time_of_day = slot
+    meta.capture_time_source = src
+    meta.camera_unit = detect_camera_unit(video_path, meta.camera_profile, root_folder=root_folder)
 
     return meta
 

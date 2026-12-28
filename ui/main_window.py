@@ -58,6 +58,7 @@ from ui.cloud_sync_dialog import CloudSyncDialog
 from ui.color_match_dialog import ColorMatchStudioDialog
 from ui.drop_utils import classify_paths, extract_dropped_payload, has_droppable_media
 from ui.filter_sidebar import FilterSidebar
+from ui.job_schedule_dialog import JobScheduleDialog
 from ui.nle_roundtrip_dialog import NLERoundTripDialog
 from ui.photo_studio_dialog import PhotoStudioDialog
 from ui.progress_dialog import ProgressDialog
@@ -402,8 +403,21 @@ class MainWindow(QMainWindow):
         s_lay.addWidget(self.lbl_showing)
 
         s_lay.addSpacing(8)
+        self.btn_job_schedule = QPushButton("🕒 Tiến trình Job (Sáng→Đêm)")
+        self.btn_job_schedule.setStyleSheet("background:#1E3A8A; border:1px solid #3B82F6; color:#EFF6FF; font-weight:600;")
+        self.btn_job_schedule.setToolTip(
+            "Phân tích toàn bộ source đa máy theo thời gian thực (Rạng sáng / Sáng / Trưa / Chiều / Tối / Đêm), "
+            "gom phiên quay & đồng bộ lệch giờ giữa các máy"
+        )
+        self.btn_job_schedule.clicked.connect(self._open_job_schedule_dialog)
+        s_lay.addWidget(self.btn_job_schedule)
+
+        s_lay.addSpacing(8)
         s_lay.addWidget(QLabel("Sắp xếp:"))
         self.combo_sort = QComboBox()
+        self.combo_sort.addItem("🕒 Thời gian quay thực tế (Cũ → Mới)", "time_asc")
+        self.combo_sort.addItem("🕒 Thời gian quay thực tế (Mới → Cũ)", "time_desc")
+        self.combo_sort.addItem("🌅 Buổi quay (Rạng sáng→Đêm) & Máy", "time_slot_cam")
         self.combo_sort.addItem("Tên file (A–Z)", "name")
         self.combo_sort.addItem("Đánh giá sao (★ cao nhất)", "rating_desc")
         self.combo_sort.addItem("Điểm AI cao nhất", "score_desc")
@@ -414,6 +428,7 @@ class MainWindow(QMainWindow):
         self.combo_sort.addItem("Camera Color Profile", "profile")
         self.combo_sort.addItem("Thời lượng dài nhất", "duration_desc")
         self.combo_sort.addItem("Độ khớp tìm kiếm AI", "semantic")
+        self.combo_sort.setCurrentIndex(0)
         self.combo_sort.currentIndexChanged.connect(self._apply_filters)
         s_lay.addWidget(self.combo_sort)
         main_lay.addWidget(subbar)
@@ -1572,16 +1587,74 @@ class MainWindow(QMainWindow):
             + (f"\nLỗi: {len(errs)}" if errs else ""),
         )
 
+    def _open_job_schedule_dialog(self) -> None:
+        if not self.all_clips:
+            QMessageBox.information(self, "Chưa có source", "Hãy mở hoặc kéo thả thư mục source video vào app trước.")
+            return
+        dlg = JobScheduleDialog(clips=self.all_clips, root_folder=self.current_folder, parent=self)
+
+        def _on_filter(slot: str, sdate: str, cam: str, sort_chrono: bool) -> None:
+            if sort_chrono:
+                t_idx = self.combo_sort.findData("time_asc")
+                if t_idx >= 0:
+                    self.combo_sort.blockSignals(True)
+                    self.combo_sort.setCurrentIndex(t_idx)
+                    self.combo_sort.blockSignals(False)
+            self.sidebar.select_time_filter(time_slot=slot, shoot_date=sdate, camera_unit=cam)
+            self._switch_tab("all")
+
+        def _on_timestamps_adj(msg: str) -> None:
+            self.sidebar.populate_from_results(self.all_clips)
+            self._apply_filters()
+            self._record_action("Timeline", "Đồng bộ lệch giờ máy quay", details=msg)
+            self._save_cache()
+
+        dlg.apply_filter_requested.connect(_on_filter)
+        dlg.add_to_timeline_requested.connect(self._add_clips_to_sequence)
+        dlg.organize_requested.connect(lambda mode: self._run_auto_organize(mode=mode, move_mode=False))
+        dlg.timestamps_adjusted.connect(_on_timestamps_adj)
+        dlg.exec()
+
+    def _run_auto_organize(self, mode: str, move_mode: bool = False) -> None:
+        targets = list(self.filtered_clips) if self.filtered_clips else list(self.all_clips)
+        if not targets:
+            QMessageBox.information(self, "Chưa có clip", "Hãy quét thư mục video trước.")
+            return
+        dest = QFileDialog.getExistingDirectory(
+            self, "Chọn thư mục gốc để tạo các thư mục con phân loại", str(self.current_folder or Path.home())
+        )
+        if not dest:
+            return
+        self.inspector.stop_playback()
+        ok, errs = auto_organize_subfolders(targets, Path(dest), mode=mode, move=move_mode)
+        self._record_action(
+            "Xuất file",
+            f"{'Move' if move_mode else 'Copy'} phân loại thư mục ({mode})",
+            target=Path(dest).name,
+            details=f"{ok}/{len(targets)} clip",
+        )
+        QMessageBox.information(
+            self,
+            "Hoàn tất phân loại tự động",
+            f"Đã phân loại {ok}/{len(targets)} clip vào các thư mục con trong:\n{dest}"
+            + (f"\nLỗi: {len(errs)}" if errs else ""),
+        )
+
     def _auto_organize_menu(self) -> None:
         targets = list(self.filtered_clips) if self.filtered_clips else list(self.all_clips)
         if not targets:
             QMessageBox.information(self, "Chưa có clip", "Hãy quét thư mục video trước.")
             return
         menu = QMenu(self)
+        a_dt_cam_copy = menu.addAction(f"🕒 Copy phân loại theo Ngày / 6 Buổi (Rạng sáng→Đêm) / Máy quay [{len(targets)} clip]")
+        a_slot_copy = menu.addAction(f"🌅 Copy phân loại theo 6 Buổi trong ngày (01_RangSang → 06_Dem) [{len(targets)} clip]")
+        a_cam_copy = menu.addAction(f"🎥 Copy phân loại theo từng Máy quay → Buổi [{len(targets)} clip]")
+        menu.addSeparator()
         a_qual_copy = menu.addAction(f"Copy phân loại theo Chất lượng (_Picked / _Best / _Shaky / _Blur...) [{len(targets)} clip]")
         a_prof_copy = menu.addAction(f"Copy phân loại theo Camera Color Profile (S-Log3 / C-Log3 / D-Log / Rec.709...) [{len(targets)} clip]")
         a_res_copy = menu.addAction(f"Copy phân loại theo Độ phân giải & FPS (4K_60fps / 1080p_24fps...) [{len(targets)} clip]")
         menu.addSeparator()
+        a_dt_cam_move = menu.addAction(f"✂ Move phân loại theo Ngày / 6 Buổi / Máy quay [{len(targets)} clip]")
         a_qual_move = menu.addAction(f"✂ Move phân loại theo Chất lượng [{len(targets)} clip]")
         a_prof_move = menu.addAction(f"✂ Move phân loại theo Camera Color Profile [{len(targets)} clip]")
 
@@ -1590,26 +1663,19 @@ class MainWindow(QMainWindow):
             return
         mode = "quality"
         move_mode = False
-        if chosen in (a_prof_copy, a_prof_move):
+        if chosen in (a_dt_cam_copy, a_dt_cam_move):
+            mode = "date_time_camera"
+        elif chosen == a_slot_copy:
+            mode = "time_of_day"
+        elif chosen == a_cam_copy:
+            mode = "camera_unit"
+        elif chosen in (a_prof_copy, a_prof_move):
             mode = "profile"
         elif chosen == a_res_copy:
             mode = "resolution_fps"
-        if chosen in (a_qual_move, a_prof_move):
+        if chosen in (a_dt_cam_move, a_qual_move, a_prof_move):
             move_mode = True
-
-        dest = QFileDialog.getExistingDirectory(
-            self, "Chọn thư mục gốc để tạo các thư mục con phân loại", str(self.current_folder or Path.home())
-        )
-        if not dest:
-            return
-        self.inspector.stop_playback()
-        ok, errs = auto_organize_subfolders(targets, Path(dest), mode=mode, move=move_mode)
-        QMessageBox.information(
-            self,
-            "Hoàn tất phân loại tự động",
-            f"Đã phân loại {ok}/{len(targets)} clip vào các thư mục con trong:\n{dest}"
-            + (f"\nLỗi: {len(errs)}" if errs else ""),
-        )
+        self._run_auto_organize(mode=mode, move_mode=move_mode)
 
     def _export_xml_for_items(self, targets: List[VideoAnalysisResult]) -> None:
         if not targets:

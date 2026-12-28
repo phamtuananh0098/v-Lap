@@ -141,6 +141,13 @@ class VideoMetadata:
     bitrate_mbps: float = 0.0
     file_size_mb: float = 0.0
     creation_time: str = ""
+    capture_timestamp: float = 0.0
+    capture_datetime_str: str = ""
+    shoot_date: str = ""
+    time_of_day: str = ""              # Rạng sáng | Sáng | Trưa | Chiều | Tối | Đêm
+    capture_time_source: str = ""      # Sidecar XML | QuickTime Metadata | Metadata | Filename | File mtime
+    camera_unit: str = ""              # e.g. Sony FX3 | Canon EOS R5 | CAM_A (Sony FX3) | DJI Mavic 3 Pro
+    time_offset_sec: int = 0
     has_audio: bool = False
     audio_codec: str = ""
     audio_channels: int = 0
@@ -208,6 +215,13 @@ class VideoMetadata:
             bitrate_mbps=float(d.get("bitrate_mbps", 0.0)),
             file_size_mb=float(d.get("file_size_mb", 0.0)),
             creation_time=d.get("creation_time", ""),
+            capture_timestamp=float(d.get("capture_timestamp", 0.0) or 0.0),
+            capture_datetime_str=str(d.get("capture_datetime_str", "")),
+            shoot_date=str(d.get("shoot_date", "")),
+            time_of_day=str(d.get("time_of_day", "")),
+            capture_time_source=str(d.get("capture_time_source", "")),
+            camera_unit=str(d.get("camera_unit", "")),
+            time_offset_sec=int(d.get("time_offset_sec", 0) or 0),
             has_audio=bool(d.get("has_audio", False)),
             audio_codec=d.get("audio_codec", ""),
             audio_channels=int(d.get("audio_channels", 0)),
@@ -566,6 +580,10 @@ class FilterCriteria:
     profile_names: Set[str] = field(default_factory=set)
     profile_families: Set[str] = field(default_factory=set)
     camera_makes: Set[str] = field(default_factory=set)
+    camera_units: Set[str] = field(default_factory=set)
+    time_of_day_slots: Set[str] = field(default_factory=set)  # Rạng sáng | Sáng | Trưa | Chiều | Tối | Đêm
+    shoot_dates: Set[str] = field(default_factory=set)        # YYYY-MM-DD
+    only_multicam_overlap: bool = False
     resolutions: Set[str] = field(default_factory=set)
     orientations: Set[str] = field(default_factory=set)
     fps_buckets: Set[str] = field(default_factory=set)

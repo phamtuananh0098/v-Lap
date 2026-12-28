@@ -13,6 +13,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QMouseEvent, QPainter, QPainter
 from PySide6.QtWidgets import QAbstractItemView, QListView, QStyleOptionViewItem, QStyledItemDelegate
 
 from core.models import ClipDecision, VideoAnalysisResult
+from core.timeline_organizer import time_slot_badge
 from ui.theme import profile_badge_colors
 
 
@@ -202,6 +203,15 @@ class VideoCardDelegate(QStyledItemDelegate):
         mw = painter.fontMetrics().horizontalAdvance(meta_pill) + 12
         self._draw_pill(painter, thumb_rect.right() - mw - 6, thumb_rect.top() + 6, meta_pill, "#111827", "#E5E7EB", 8, 140)
 
+        # Second-Row Right: Real-Time Shooting Clock & Time-of-Day Slot Pill (e.g. ☀️ 08:14 · Sáng)
+        if item.metadata.time_of_day:
+            t_icon, t_bg, t_fg = time_slot_badge(item.metadata.time_of_day)
+            hhmm = item.metadata.capture_datetime_str[11:16] if len(item.metadata.capture_datetime_str) >= 16 else ""
+            time_pill = f"{t_icon} {hhmm} · {item.metadata.time_of_day}".strip() if hhmm else f"{t_icon} {item.metadata.time_of_day}"
+            painter.setFont(f_meta)
+            tw_t = min(140, painter.fontMetrics().horizontalAdvance(time_pill) + 12)
+            self._draw_pill(painter, thumb_rect.right() - tw_t - 6, thumb_rect.top() + 29, time_pill, t_bg, t_fg, 8, 140)
+
         # Bottom-Left of Thumbnail: AI Score + Stars + Trim/Note badges + Semantic Match
         score = item.overall_score
         s_bg = "#059669" if score >= 70 else ("#D97706" if score >= 45 else "#DC2626")
@@ -264,8 +274,8 @@ class VideoCardDelegate(QStyledItemDelegate):
         painter.drawText(QRect(body_x, cur_y, body_w, 18), Qt.AlignLeft | Qt.AlignVCenter, title_text)
         cur_y += 20
 
-        # Sub-line: Camera / Codec / Audio summary (highlights Mono / One-Sided channels!)
-        cam_str = f"{prof.camera_make} {prof.camera_model}".strip() or item.metadata.codec
+        # Sub-line: Camera Unit / Codec / Audio summary (highlights Mono / One-Sided channels!)
+        cam_str = item.metadata.camera_unit or f"{prof.camera_make} {prof.camera_model}".strip() or item.metadata.codec
         if item.audio_channel_mode == "mono":
             ch_short = "Mono 1ch"
         elif item.audio_channel_mode == "one_sided_left":

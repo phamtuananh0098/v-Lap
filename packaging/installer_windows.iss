@@ -1,9 +1,9 @@
-; Inno Setup 6 Installer Script for v-Lap V1.2.0 (Windows x64)
+; Inno Setup 6 Installer Script for v-Lap V1.3.0 (Windows x64)
 ; Supports seamless in-place upgrades via In-App GitHub Auto-Updater (/SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS)
 ; Automatically removes ALL older version shortcuts (Desktop & Start Menu) and replaces them with the new version shortcut!
 #define MyAppName "v-Lap"
-#define MyAppVersion "1.2.0"
-#define MyAppDisplay "v-Lap V1.2.0"
+#define MyAppVersion "1.3.0"
+#define MyAppDisplay "v-Lap V1.3.0"
 #define MyAppPublisher "v-Lap Studio (Open-Source)"
 #define MyAppExeName "v-Lap.exe"
 
@@ -18,7 +18,7 @@ DefaultGroupName={#MyAppDisplay}
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 OutputDir=..\release
-OutputBaseFilename=v-Lap_V1.2.0_Setup_Windows_x64
+OutputBaseFilename=v-Lap_V1.3.0_Setup_Windows_x64
 SetupIconFile=..\assets\vlap_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/fast
