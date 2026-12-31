@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image
 
 from core.models import VideoMetadata
+from core.nle_project_reader import is_proxy_video_path
 from core.paths import find_executable, get_cache_dir
 from core.profile_detector import detect_camera_profile
 from core.timeline_organizer import detect_camera_unit, resolve_capture_time
@@ -24,10 +25,11 @@ from core.timeline_organizer import detect_camera_unit, resolve_capture_time
 VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".mkv", ".mxf", ".avi", ".mts", ".m2ts", ".webm",
     ".m4v", ".mpg", ".mpeg", ".ts", ".braw", ".r3d", ".crm", ".insv",
+    ".lrv",
 }
 
-PROXY_SKIP_EXTENSIONS = {".lrv", ".thm", ".srt", ".xml"}
-PROXY_DIR_NAMES = {"proxy", "proxies", "cache", "thumbnails", ".videopicklab"}
+ALWAYS_SKIP_DIR_NAMES = {"cache", "thumbnails", ".videopicklab", "__pycache__"}
+PROXY_DIR_NAMES = {"proxy", "proxies", "proxy media", "proxymedia", "optimizedmedia", "lowres", "lrv"}
 
 
 def _no_window_kwargs() -> Dict[str, Any]:
@@ -36,8 +38,8 @@ def _no_window_kwargs() -> Dict[str, Any]:
     return {}
 
 
-def scan_video_files(folder: Path, recursive: bool = True, skip_proxies: bool = True) -> List[Path]:
-    """Scan a folder for supported video source files."""
+def scan_video_files(folder: Path, recursive: bool = True, skip_proxies: bool = False) -> List[Path]:
+    """Scan a folder for supported video source & proxy files."""
     files: List[Path] = []
     if not folder.exists():
         return files
@@ -46,13 +48,16 @@ def scan_video_files(folder: Path, recursive: bool = True, skip_proxies: bool = 
     for p in iterator:
         if not p.is_file():
             continue
+        if p.name.startswith("._"):
+            continue
         ext = p.suffix.lower()
         if ext not in VIDEO_EXTENSIONS:
             continue
+        rel_dirs = [part.lower() for part in p.relative_to(folder).parts[:-1]]
+        if any(part in ALWAYS_SKIP_DIR_NAMES for part in rel_dirs):
+            continue
         if skip_proxies:
-            if any(part.lower() in PROXY_DIR_NAMES for part in p.relative_to(folder).parts[:-1]):
-                continue
-            if p.name.startswith("._") or p.stem.lower().endswith("_proxy"):
+            if any(part in PROXY_DIR_NAMES for part in rel_dirs) or is_proxy_video_path(p):
                 continue
         files.append(p)
 
@@ -88,6 +93,7 @@ def probe_video_metadata(
     except Exception:
         pass
     meta.container = video_path.suffix.lstrip(".").upper()
+    meta.is_proxy = is_proxy_video_path(video_path)
 
     ffprobe = ffprobe_path or find_executable("ffprobe")
     if not ffprobe:

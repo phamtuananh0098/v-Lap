@@ -49,6 +49,7 @@ from core.exporter import (
 from core.hardware import HardwareProfile, detect_hardware
 from core.models import ClipDecision, FilterCriteria, VideoAnalysisResult, VideoCullSettings
 from core.nle_bridge import NLEImportSummary
+from core.nle_project_reader import NLEProjectReadResult, pair_originals_and_proxies
 from core.project_manager import ActionLogEntry, ProjectManager, project_id_for_folder
 from core.updater import UpdateInfo, normalize_github_repo
 from core.version import APP_SHORT_TITLE, APP_TITLE, DEFAULT_GITHUB_REPO
@@ -59,6 +60,7 @@ from ui.color_match_dialog import ColorMatchStudioDialog
 from ui.drop_utils import classify_paths, extract_dropped_payload, has_droppable_media
 from ui.filter_sidebar import FilterSidebar
 from ui.job_schedule_dialog import JobScheduleDialog
+from ui.nle_project_dialog import NLEProjectLoaderDialog
 from ui.nle_roundtrip_dialog import NLERoundTripDialog
 from ui.photo_studio_dialog import PhotoStudioDialog
 from ui.progress_dialog import ProgressDialog
@@ -293,10 +295,10 @@ class MainWindow(QMainWindow):
 
         h_lay.addSpacing(8)
 
-        self.btn_folder = QPushButton("📂 Mở thư mục")
+        self.btn_folder = QPushButton("📂 Mở nguồn ▾")
         self.btn_folder.setObjectName("PrimaryBtn")
-        self.btn_folder.setToolTip("Chọn thư mục chứa Source Video để quét & lọc AI")
-        self.btn_folder.clicked.connect(self._choose_folder)
+        self.btn_folder.setToolTip("Mở thư mục Source Video (Gốc + Proxy) hoặc mở trực tiếp Project Premiere (.prproj) / DaVinci Resolve (.drp / .dra)")
+        self.btn_folder.clicked.connect(self._open_source_menu)
         h_lay.addWidget(self.btn_folder)
 
         self.chk_recursive = QCheckBox("Thư mục con")
@@ -304,6 +306,12 @@ class MainWindow(QMainWindow):
         self.chk_recursive.setChecked(self.settings.recursive_scan)
         self.chk_recursive.stateChanged.connect(self._on_recursive_changed)
         h_lay.addWidget(self.chk_recursive)
+
+        self.chk_include_proxy = QCheckBox("Đọc Proxy")
+        self.chk_include_proxy.setToolTip("Bật để đọc cả các file Proxy (_Proxy, thư mục Proxy/Proxies, .LRV) trong project Premiere / Resolve")
+        self.chk_include_proxy.setChecked(not self.settings.skip_proxy_files)
+        self.chk_include_proxy.stateChanged.connect(self._on_include_proxy_changed)
+        h_lay.addWidget(self.chk_include_proxy)
 
         self.btn_rescan = QPushButton("↻")
         self.btn_rescan.setToolTip("Quét lại thư mục hiện tại từ đầu (bỏ qua cache)")
@@ -533,10 +541,144 @@ class MainWindow(QMainWindow):
         a_lay.addWidget(self.btn_roundtrip_bar)
         main_lay.addWidget(action_bar)
 
-    # ==================== FOLDER & SCAN ====================
+    # ==================== FOLDER, NLE PROJECT (.prproj / .drp / .dra) & SCAN ====================
     def _on_recursive_changed(self) -> None:
         self.settings.recursive_scan = self.chk_recursive.isChecked()
         self.settings.save()
+
+    def _on_include_proxy_changed(self) -> None:
+        self.settings.skip_proxy_files = not self.chk_include_proxy.isChecked()
+        self.settings.save()
+
+    def _open_source_menu(self) -> None:
+        menu = QMenu(self)
+        a_dir = menu.addAction("📂 Mở thư mục Source Video (tự đọc cả Proxy & thư mục con)...")
+        menu.addSeparator()
+        a_pr = menu.addAction("🟣 Mở Project Adobe Premiere Pro (.prproj) — Gốc + Proxy...")
+        a_drp = menu.addAction("🟢 Mở Project DaVinci Resolve (.drp / .fcpxml / .xml) — Gốc + Proxy...")
+        a_dra = menu.addAction("📁 Mở thư mục DaVinci Resolve Archive (.dra) — MediaFiles + Proxy...")
+        chosen = menu.exec(self.btn_folder.mapToGlobal(self.btn_folder.rect().bottomLeft()))
+        if not chosen:
+            return
+        if chosen == a_dir:
+            self._choose_folder()
+        elif chosen == a_pr:
+            self._choose_nle_project_file("Adobe Premiere Pro Project (*.prproj);;All NLE Projects (*.prproj *.drp *.fcpxml *.xml *.edl)")
+        elif chosen == a_drp:
+            self._choose_nle_project_file("DaVinci Resolve / NLE (*.drp *.fcpxml *.xml *.edl);;All NLE Projects (*.prproj *.drp *.fcpxml *.xml *.edl)")
+        elif chosen == a_dra:
+            self._choose_nle_dra_folder()
+
+    def _choose_nle_project_file(self, file_filter: str) -> None:
+        start_dir = str(self.current_folder) if self.current_folder else str(Path.home())
+        fp, _ = QFileDialog.getOpenFileName(self, "Chọn Project Premiere Pro / DaVinci Resolve", start_dir, file_filter)
+        if fp:
+            self._open_nle_project_file(Path(fp))
+
+    def _choose_nle_dra_folder(self) -> None:
+        start_dir = str(self.current_folder) if self.current_folder else str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Chọn thư mục DaVinci Resolve Archive (.dra)", start_dir)
+        if chosen:
+            self._open_nle_project_file(Path(chosen))
+
+    def _open_nle_project_file(self, project_path: Path) -> None:
+        dlg = NLEProjectLoaderDialog(project_path, parent=self)
+        if not dlg.exec():
+            return
+        proj_data, file_plan, merge_mode = dlg.get_load_plan()
+        if not proj_data or not file_plan:
+            return
+        self._load_nle_project_plan(proj_data, file_plan, merge_mode=merge_mode)
+
+    def _load_nle_project_plan(
+        self,
+        proj_data: NLEProjectReadResult,
+        file_plan: List[tuple],
+        merge_mode: bool = False,
+    ) -> None:
+        """Analyze selected source & proxy files from a Premiere/Resolve project and tag NLE/Proxy metadata."""
+        self.inspector.stop_playback()
+        if not merge_mode and self.current_folder and self.all_clips:
+            self._flush_cache_now()
+
+        paths = [fp for fp, _ in file_plan]
+        tags_by_path: dict[Path, dict] = {}
+        for fp, tags in file_plan:
+            try:
+                tags_by_path[fp.resolve()] = tags
+            except Exception:
+                tags_by_path[fp] = tags
+
+        prog = ProgressDialog(
+            f"Đang nạp {len(paths)} file Source & Proxy từ {proj_data.nle_app} ({proj_data.project_name})...",
+            self,
+        )
+        self._drop_worker = DropAnalyzeWorker(self.pipeline, paths)
+        self._drop_worker.progress.connect(prog.update_progress)
+        prog.cancel_requested.connect(self._drop_worker.cancel)
+
+        def on_done(new_results: List[VideoAnalysisResult]) -> None:
+            prog.accept()
+            for res in new_results:
+                try:
+                    t = tags_by_path.get(res.file_path.resolve()) or tags_by_path.get(res.file_path) or {}
+                except Exception:
+                    t = tags_by_path.get(res.file_path) or {}
+                if t:
+                    if t.get("is_proxy") == "1":
+                        res.metadata.is_proxy = True
+                    if t.get("original_source_path"):
+                        res.metadata.original_source_path = t["original_source_path"]
+                    if t.get("proxy_file_path"):
+                        res.metadata.proxy_file_path = t["proxy_file_path"]
+                    if t.get("nle_source_app"):
+                        res.metadata.nle_source_app = t["nle_source_app"]
+                    if t.get("nle_bin_name"):
+                        res.metadata.nle_bin_name = t["nle_bin_name"]
+
+            base_dir = proj_data.project_path if proj_data.project_path.is_dir() else proj_data.project_path.parent
+            if not merge_mode:
+                self.current_folder = base_dir
+                self.current_project_id = project_id_for_folder(proj_data.project_path)
+                self.current_project_name = f"{proj_data.project_name} ({proj_data.nle_app})"
+                self.lbl_folder.setText(f"{self.current_project_name}  ({proj_data.project_path})")
+                self.btn_rescan.setEnabled(base_dir.exists())
+                self.all_clips = new_results
+                self.sequence_panel.clear_sequence()
+                prev_snap = self.project_manager.load_snapshot(self.current_project_id)
+                self.action_history = list(prev_snap.action_history) if prev_snap else []
+            else:
+                existing = {c.file_path for c in self.all_clips}
+                for r in new_results:
+                    if r.file_path not in existing:
+                        self.all_clips.append(r)
+
+            prx_n, paired_n = pair_originals_and_proxies(self.all_clips)
+            self.sidebar.populate_from_results(self.all_clips)
+            self._apply_filters()
+            if new_results:
+                self._focus_clip_in_grid(new_results[0])
+            self._record_action(
+                "Mở dự án",
+                f"Đọc Project {proj_data.nle_app} (+Proxy)",
+                target=proj_data.project_name,
+                details=f"{len(new_results)} file ({prx_n} Proxy · {paired_n} cặp Gốc↔Proxy)",
+            )
+            self._save_project_now()
+            self.statusBar().showMessage(
+                f"✓ Đã nạp {len(new_results)} clip từ {proj_data.nle_app} '{proj_data.project_name}' ({prx_n} Proxy, {paired_n} cặp Gốc↔Proxy).",
+                6000,
+            )
+
+        def on_fail(err: str) -> None:
+            prog.reject()
+            QMessageBox.critical(self, "Lỗi nạp Project NLE", err)
+
+        self._drop_worker.finished_drop.connect(on_done)
+        self._drop_worker.failed.connect(on_fail)
+        self._drop_worker.start()
+        prog.exec()
+        self._wait_worker(self._drop_worker)
 
     def _choose_folder(self) -> None:
         start_dir = str(self.current_folder) if self.current_folder else str(Path.home())
@@ -1165,9 +1307,18 @@ class MainWindow(QMainWindow):
 
     # ==================== DIRECT DRAG & DROP (ZERO FULL RELOAD!) ====================
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if has_droppable_media(event.mimeData(), allow_videos=True, allow_photos=True, allow_folders=True):
+        if has_droppable_media(
+            event.mimeData(),
+            allow_videos=True,
+            allow_photos=True,
+            allow_folders=True,
+            allow_nle_projects=True,
+        ):
             event.acceptProposedAction()
-            self.statusBar().showMessage("⬇ Thả file Video / Ảnh / Thư mục vào đây để thêm ngay (không cần quét lại thư mục)...", 4000)
+            self.statusBar().showMessage(
+                "⬇ Thả Video / Proxy / Ảnh / Project Premiere (.prproj) / Resolve (.drp, .dra) vào đây...",
+                4000,
+            )
         else:
             event.ignore()
 
@@ -1182,7 +1333,10 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         event.acceptProposedAction()
-        self.handle_dropped_paths(payload.videos, payload.photos, payload.folders)
+        if payload.nle_projects:
+            self._open_nle_project_file(payload.nle_projects[0])
+        if payload.videos or payload.photos:
+            self.handle_dropped_paths(payload.videos, payload.photos, payload.folders)
 
     def handle_dropped_paths(
         self,
@@ -1418,6 +1572,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         dlg.timeline_synced.connect(self._on_nle_timeline_synced)
+        dlg.open_nle_project_requested.connect(self._open_nle_project_file)
         dlg.exec()
 
     def _on_nle_timeline_synced(self, summary: NLEImportSummary) -> None:

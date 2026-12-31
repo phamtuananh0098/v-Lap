@@ -185,15 +185,23 @@ class VideoCardDelegate(QStyledItemDelegate):
         # Top-Left: Camera Color Profile Pill (S-Log3 10b, D-Log M, HLG, Rec.709...)
         prof = item.metadata.camera_profile
         p_bg, p_fg = profile_badge_colors(prof.profile_name, prof.profile_family)
-        self._draw_pill(painter, thumb_rect.left() + 7, thumb_rect.top() + 6, prof.short_badge, p_bg, p_fg, 8, 150)
+        pw_prof = self._draw_pill(painter, thumb_rect.left() + 7, thumb_rect.top() + 6, prof.short_badge, p_bg, p_fg, 8, 128)
 
-        # Second-Row Left: Mono / One-Sided Audio Warning Pill (clickable convert in Inspector!)
+        # Second-Row Left: Proxy / Linked-Proxy / Mono Audio Badges
+        left_row2_x = thumb_rect.left() + 7
+        if item.metadata.is_proxy:
+            pw_px = self._draw_pill(painter, left_row2_x, thumb_rect.top() + 29, "⚡ PROXY", "#0E7490", "#CFFAFE", 8, 76)
+            left_row2_x += pw_px + 4
+        elif item.metadata.proxy_file_path:
+            pw_px = self._draw_pill(painter, left_row2_x, thumb_rect.top() + 29, "+PROXY", "#1E3A8A", "#BFDBFE", 8, 66)
+            left_row2_x += pw_px + 4
+
         if item.needs_stereo_fix:
             audio_tag = (
                 "🎧 MONO" if item.audio_channel_mode == "mono"
                 else ("⚠ L-ONLY" if item.audio_channel_mode == "one_sided_left" else "⚠ R-ONLY")
             )
-            self._draw_pill(painter, thumb_rect.left() + 7, thumb_rect.top() + 29, audio_tag, "#B45309", "#FEF3C7", 8, 92)
+            self._draw_pill(painter, left_row2_x, thumb_rect.top() + 29, audio_tag, "#B45309", "#FEF3C7", 8, 86)
 
         # Top-Right: Resolution + FPS + Duration
         fps_str = f"{int(round(item.metadata.fps))}p" if item.metadata.fps > 0 else ""

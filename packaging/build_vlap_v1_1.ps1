@@ -47,7 +47,7 @@ $Iscc = @(
 
 $ReleaseDir = Join-Path $Root "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
-Get-ChildItem -Path $ReleaseDir -Include "v-Lap_V*_Setup_Windows_x64*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+Get-ChildItem -Path $ReleaseDir -Filter "v-Lap_V*_Setup_Windows_x64*" -File -ErrorAction SilentlyContinue | Remove-Item -Force
 
 if ($Iscc) {
     & $Iscc (Join-Path $Root "packaging\installer_windows.iss")
@@ -68,5 +68,9 @@ if ($Lines.Count -gt 0) {
     [System.IO.File]::WriteAllLines($ManifestPath, $Lines)
     Write-Host "  SHA-256 manifest written: $ManifestPath" -ForegroundColor Green
 }
+
+Write-Host "=== Cleaning temporary build/ and dist/ folders to save ~4.6 GB ===" -ForegroundColor Cyan
+Remove-Item -Path (Join-Path $Root "build") -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path $Root "dist") -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "=== BUILD_VLAP_DONE (v$AppVersion) ===" -ForegroundColor Green

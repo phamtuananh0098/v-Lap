@@ -111,6 +111,22 @@ class FilterSidebar(QFrame):
         self.chk_multicam.stateChanged.connect(self._emit_changed)
         self.lay.addWidget(self.chk_multicam)
 
+        # --- 0a. NLE PROJECT (PREMIERE / RESOLVE) & PROXY FILTER ---
+        self._add_section("🎬 PROJECT PREMIERE / RESOLVE & PROXY")
+        self.combo_media_role = QComboBox()
+        self.combo_media_role.addItem("Nguồn media: Tất cả (Gốc + Proxy)", "all")
+        self.combo_media_role.addItem("🎞 Chỉ File Gốc (Original)", "originals_only")
+        self.combo_media_role.addItem("⚡ Chỉ File Proxy (_Proxy / Proxy/ / .LRV)", "proxies_only")
+        self.combo_media_role.addItem("🔗 File Gốc đã có Proxy liên kết", "has_proxy")
+        self.combo_media_role.addItem("🎬 Chỉ clip từ Project Premiere / Resolve", "nle_only")
+        self.combo_media_role.currentIndexChanged.connect(self._emit_changed)
+        self.lay.addWidget(self.combo_media_role)
+
+        self.combo_nle_bin = QComboBox()
+        self.combo_nle_bin.addItem("Bin Project: Tất cả", "")
+        self.combo_nle_bin.currentIndexChanged.connect(self._emit_changed)
+        self.lay.addWidget(self.combo_nle_bin)
+
         # --- 0b. STAR RATING, NOTES & TRIM FILTERS ---
         self._add_section("★ ĐÁNH GIÁ SAO, GHI CHÚ & CẮT")
         self.combo_rating = QComboBox()
@@ -287,6 +303,27 @@ class FilterSidebar(QFrame):
             prev_make = self.combo_make.currentData()
             prev_date = self.combo_shoot_date.currentData()
             prev_cam = self.combo_cam_unit.currentData()
+            prev_bin = self.combo_nle_bin.currentData()
+
+            # Update Media Role counts (Original vs Proxy)
+            prx_cnt = sum(1 for i in items if i.metadata.is_proxy)
+            orig_cnt = len(items) - prx_cnt
+            linked_cnt = sum(1 for i in items if not i.metadata.is_proxy and i.metadata.proxy_file_path)
+            self.combo_media_role.setItemText(0, f"Nguồn media: Tất cả ({orig_cnt} Gốc · {prx_cnt} Proxy)")
+            self.combo_media_role.setItemText(1, f"🎞 Chỉ File Gốc ({orig_cnt})")
+            self.combo_media_role.setItemText(2, f"⚡ Chỉ File Proxy ({prx_cnt})")
+            self.combo_media_role.setItemText(3, f"🔗 File Gốc có Proxy đi kèm ({linked_cnt})")
+
+            # Populate NLE Project Bins
+            self.combo_nle_bin.clear()
+            self.combo_nle_bin.addItem("Bin Project: Tất cả", "")
+            bin_counts = Counter(i.metadata.nle_bin_name for i in items if i.metadata.nle_bin_name)
+            for bn, cnt in bin_counts.most_common():
+                self.combo_nle_bin.addItem(f"📁 Bin: {bn} ({cnt})", bn)
+            if prev_bin:
+                b_idx = self.combo_nle_bin.findData(prev_bin)
+                if b_idx >= 0:
+                    self.combo_nle_bin.setCurrentIndex(b_idx)
 
             # Real-Time 6 Time-of-Day slots counts (Rạng sáng -> Đêm)
             slot_counts = Counter(i.metadata.time_of_day for i in items if i.metadata.time_of_day)
@@ -379,6 +416,8 @@ class FilterSidebar(QFrame):
             self.combo_shoot_date.setCurrentIndex(0)
             self.combo_cam_unit.setCurrentIndex(0)
             self.chk_multicam.setChecked(False)
+            self.combo_media_role.setCurrentIndex(0)
+            self.combo_nle_bin.setCurrentIndex(0)
             self.chk_only_notes.setChecked(False)
             self.chk_only_trimmed.setChecked(False)
             self.chk_10bit.setChecked(False)
@@ -433,6 +472,9 @@ class FilterSidebar(QFrame):
         cu = self.combo_cam_unit.currentData()
         base.camera_units = {cu} if cu else set()
         base.only_multicam_overlap = self.chk_multicam.isChecked()
+        base.media_role_filter = str(self.combo_media_role.currentData() or "all")
+        nb = self.combo_nle_bin.currentData()
+        base.nle_bins = {nb} if nb else set()
         base.profile_families = {k for k, cb in self.profile_family_checks.items() if cb.isChecked()}
         base.profile_names = {k for k, cb in self.profile_name_checks.items() if cb.isChecked()}
         mk = self.combo_make.currentData()

@@ -50,6 +50,7 @@ class NLERoundTripDialog(QDialog):
     """Studio Round-Trip Hub between VideoPickLab, Adobe Premiere Pro, and DaVinci Resolve."""
 
     timeline_synced = Signal(object)  # NLEImportSummary
+    open_nle_project_requested = Signal(object)  # Path (.prproj / .drp / .dra)
 
     def __init__(
         self,
@@ -234,6 +235,36 @@ class NLERoundTripDialog(QDialog):
         )
         self.lbl_import_result.setVisible(False)
         lay.addWidget(self.lbl_import_result)
+
+        # Direct Premiere (.prproj) / DaVinci Resolve (.drp / .dra) + Proxy Project Opener
+        g_proj = QGroupBox("Đọc trực tiếp toàn bộ Source & File Proxy từ Project Premiere Pro / DaVinci Resolve")
+        gp = QVBoxLayout(g_proj)
+        gp_desc = QLabel(
+            "Mở thẳng file dự án Premiere (.prproj), DaVinci Resolve (.drp), hoặc thư mục Resolve Archive (.dra) — "
+            "tự động đọc cả File Gốc lẫn File Proxy (_Proxy / Proxy/ / .LRV), tự ghép cặp và cho phép relink nếu đổi ổ đĩa!"
+        )
+        gp_desc.setWordWrap(True)
+        gp_desc.setStyleSheet("color:#9CA3AF; font-size:11px;")
+        gp.addWidget(gp_desc)
+        gp_row = QHBoxLayout()
+        btn_open_pr = QPushButton("🟣 Mở Project Premiere (.prproj) + Proxy...")
+        btn_open_pr.setObjectName("PrimaryBtn")
+        btn_open_pr.clicked.connect(
+            lambda: self._browse_and_emit_project("Adobe Premiere Pro Project (*.prproj);;All NLE Projects (*.prproj *.drp *.fcpxml *.xml *.edl)")
+        )
+        btn_open_drp = QPushButton("🟢 Mở Project Resolve (.drp / .fcpxml) + Proxy...")
+        btn_open_drp.setObjectName("SuccessBtn")
+        btn_open_drp.clicked.connect(
+            lambda: self._browse_and_emit_project("DaVinci Resolve (*.drp *.fcpxml *.xml);;All NLE Projects (*.prproj *.drp *.fcpxml *.xml *.edl)")
+        )
+        btn_open_dra = QPushButton("📁 Mở thư mục Resolve Archive (.dra)...")
+        btn_open_dra.clicked.connect(self._browse_and_emit_dra)
+        gp_row.addWidget(btn_open_pr)
+        gp_row.addWidget(btn_open_drp)
+        gp_row.addWidget(btn_open_dra)
+        gp.addLayout(gp_row)
+        lay.addWidget(g_proj)
+
         lay.addStretch()
         return w
 
@@ -310,6 +341,18 @@ class NLERoundTripDialog(QDialog):
         return w
 
     # ==================== HANDLERS ====================
+    def _browse_and_emit_project(self, flt: str) -> None:
+        fp, _ = QFileDialog.getOpenFileName(self, "Chọn Project Premiere Pro / DaVinci Resolve", str(self.default_dir), flt)
+        if fp:
+            self.accept()
+            self.open_nle_project_requested.emit(Path(fp))
+
+    def _browse_and_emit_dra(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Chọn thư mục DaVinci Resolve Archive (.dra)", str(self.default_dir))
+        if d:
+            self.accept()
+            self.open_nle_project_requested.emit(Path(d))
+
     def _pick_file(self, line_edit: QLineEdit, flt: str) -> None:
         fp, _ = QFileDialog.getOpenFileName(self, "Chọn file NLE", str(self.default_dir), flt)
         if fp:

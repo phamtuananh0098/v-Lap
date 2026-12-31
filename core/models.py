@@ -148,6 +148,11 @@ class VideoMetadata:
     capture_time_source: str = ""      # Sidecar XML | QuickTime Metadata | Metadata | Filename | File mtime
     camera_unit: str = ""              # e.g. Sony FX3 | Canon EOS R5 | CAM_A (Sony FX3) | DJI Mavic 3 Pro
     time_offset_sec: int = 0
+    is_proxy: bool = False             # True if file is a Premiere/Resolve/Camera Proxy (_Proxy, Proxy/, .LRV)
+    proxy_file_path: str = ""          # Linked Proxy path when this clip is an Original
+    original_source_path: str = ""     # Linked Original path when this clip is a Proxy
+    nle_source_app: str = ""           # "Adobe Premiere Pro" | "DaVinci Resolve" | ""
+    nle_bin_name: str = ""             # Bin/Folder name inside Premiere or Resolve
     has_audio: bool = False
     audio_codec: str = ""
     audio_channels: int = 0
@@ -222,6 +227,11 @@ class VideoMetadata:
             capture_time_source=str(d.get("capture_time_source", "")),
             camera_unit=str(d.get("camera_unit", "")),
             time_offset_sec=int(d.get("time_offset_sec", 0) or 0),
+            is_proxy=bool(d.get("is_proxy", False)),
+            proxy_file_path=str(d.get("proxy_file_path", "")),
+            original_source_path=str(d.get("original_source_path", "")),
+            nle_source_app=str(d.get("nle_source_app", "")),
+            nle_bin_name=str(d.get("nle_bin_name", "")),
             has_audio=bool(d.get("has_audio", False)),
             audio_codec=d.get("audio_codec", ""),
             audio_channels=int(d.get("audio_channels", 0)),
@@ -539,7 +549,7 @@ class VideoCullSettings:
 
     # Scanning
     recursive_scan: bool = True
-    skip_proxy_files: bool = True     # Skip .LRV, .THM, proxy folders
+    skip_proxy_files: bool = False    # False = Read Proxy files (_Proxy, Proxy/, Proxies/, .LRV) in projects by default!
 
     # Auto-Update via GitHub Releases
     github_repo: str = ""             # e.g. "your-username/v-Lap"
@@ -584,6 +594,8 @@ class FilterCriteria:
     time_of_day_slots: Set[str] = field(default_factory=set)  # Rạng sáng | Sáng | Trưa | Chiều | Tối | Đêm
     shoot_dates: Set[str] = field(default_factory=set)        # YYYY-MM-DD
     only_multicam_overlap: bool = False
+    media_role_filter: str = "all"                # all | originals_only | proxies_only | has_proxy | nle_only
+    nle_bins: Set[str] = field(default_factory=set)
     resolutions: Set[str] = field(default_factory=set)
     orientations: Set[str] = field(default_factory=set)
     fps_buckets: Set[str] = field(default_factory=set)

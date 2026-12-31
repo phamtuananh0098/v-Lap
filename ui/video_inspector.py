@@ -624,6 +624,21 @@ class VideoInspectorPanel(QFrame):
                 f"<b>Color Tags:</b> {cicp}",
                 f"<b>Nhận diện Profile:</b> {p.detection_method}" + (" (+XML Sidecar)" if m.sidecar_xml else ""),
             ]
+            if m.is_proxy:
+                orig_hint = Path(m.original_source_path).name if m.original_source_path else "Độc lập (Proxy-only)"
+                det_lines.insert(
+                    0,
+                    f"<b>Loại file:</b> <span style='color:#22D3EE; font-weight:700;'>⚡ FILE PROXY</span> (Gốc: {orig_hint})",
+                )
+            elif m.proxy_file_path:
+                det_lines.insert(
+                    0,
+                    f"<b>Loại file:</b> <span style='color:#34D399; font-weight:700;'>✅ FILE GỐC</span> (+Proxy: {Path(m.proxy_file_path).name})",
+                )
+            if m.nle_source_app or m.nle_bin_name:
+                nle_str = m.nle_source_app or "NLE Project"
+                bin_str = f" · Bin: {m.nle_bin_name}" if m.nle_bin_name else ""
+                det_lines.insert(1, f"<b>Project NLE:</b> <span style='color:#C084FC; font-weight:600;'>{nle_str}{bin_str}</span>")
             self.lbl_profile_details.setText("<br>".join(det_lines))
 
             # Metrics bars

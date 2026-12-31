@@ -35,6 +35,7 @@ from core.models import (
     VideoCullSettings,
     VideoGoodTag,
 )
+from core.nle_project_reader import is_proxy_video_path, pair_originals_and_proxies
 from core.paths import get_cache_dir
 from core.profile_detector import refine_profile_with_frames
 from core.timeline_organizer import TIME_SLOT_ORDER, ensure_clip_time_and_camera, find_multicam_overlaps
@@ -570,6 +571,7 @@ class VideoAnalysisPipeline:
 
         ordered = [results_map[f] for f in files if f in results_map]
         if ordered:
+            pair_originals_and_proxies(ordered)
             save_folder_cache(folder, ordered)
         return ordered
 
@@ -661,7 +663,10 @@ class VideoAnalysisPipeline:
                             prof_tag = res.metadata.camera_profile.profile_name
                             progress_cb(done_count, total, f"[{prof_tag}] {vf.name}")
 
-        return [results_map[f] for f in valid_files if f in results_map]
+        out_list = [results_map[f] for f in valid_files if f in results_map]
+        if out_list:
+            pair_originals_and_proxies(out_list)
+        return out_list
 
 
 def filter_and_sort_videos(
@@ -693,8 +698,9 @@ def filter_and_sort_videos(
                 sim = float(np.dot(q_vec, vec))
         item.search_similarity = round(sim, 3)
 
-        # Text / Semantic search gate (also matches user notes, feedback, real-time slot & camera unit!)
+        # Text / Semantic search gate (also matches user notes, feedback, real-time slot, camera unit, Proxy & NLE Bin!)
         if q_text:
+            proxy_kw = "proxy" if (meta.is_proxy or meta.proxy_file_path) else ""
             text_hit = (
                 q_lower in item.filename.lower()
                 or q_lower in prof.profile_name.lower()
@@ -703,6 +709,9 @@ def filter_and_sort_videos(
                 or q_lower in meta.camera_unit.lower()
                 or q_lower in meta.time_of_day.lower()
                 or q_lower in meta.shoot_date.lower()
+                or q_lower in meta.nle_source_app.lower()
+                or q_lower in meta.nle_bin_name.lower()
+                or (proxy_kw and q_lower in proxy_kw)
                 or q_lower in item.user_note.lower()
                 or any(q_lower in fb.text.lower() or q_lower in fb.category.lower() for fb in item.feedbacks)
                 or any(q_lower in t.lower() for t in item.scene_tags)
@@ -719,6 +728,19 @@ def filter_and_sort_videos(
             is_bad_live = item.overall_badness >= criteria.bad_sensitivity or len(item.bad_reasons) > 0
             if not is_bad_live:
                 continue
+
+        # Proxy & NLE Project Media Role Filters
+        mr = criteria.media_role_filter
+        if mr == "originals_only" and meta.is_proxy:
+            continue
+        elif mr == "proxies_only" and not meta.is_proxy:
+            continue
+        elif mr == "has_proxy" and (meta.is_proxy or not meta.proxy_file_path):
+            continue
+        elif mr == "nle_only" and not meta.nle_source_app:
+            continue
+        if criteria.nle_bins and (meta.nle_bin_name or "Chung") not in criteria.nle_bins:
+            continue
 
         # Real-Time Shooting Schedule & Multi-Camera Filters
         if criteria.time_of_day_slots and meta.time_of_day not in criteria.time_of_day_slots:
